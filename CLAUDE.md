@@ -86,5 +86,5 @@ No linter or CI is configured.
 - Penalty weights must provably dominate the objective (state the condition in a comment above the formulation, as the existing ones do).
 - Node labels may be arbitrary hashables: index edges/nodes through dicts, never `min(u, v)` / sorting labels.
 - Validate inputs with the package exceptions (`InvalidGraphError`, `InvalidSetError`, `InvalidProblemError`, `InvalidParameterError`); unknown keyword arguments must raise.
-- Spectral gaps use sparse `eigsh` with tight tolerance (`tol=1e-9`); looser tolerances silently miss degenerate levels, and dense `eigvalsh` was measured ~300x slower here.
+- Spectral gaps: dense `eigvalsh` up to 10 qubits, sparse `eigsh` above with `tol=1e-9` (looser tolerances silently miss degenerate levels). Both run under `threadpool_limits(4)`: with all 16 BLAS threads on a loaded machine the same calls were 20-40x slower. If linear algebra looks absurdly slow here, check thread count before blaming the algorithm.
 - Formulation reference: A. Lucas, arXiv:1302.5843. Where the code departs from the paper (cycle/cut enumeration for fes, ufvs, dfvs, mst, steiner_tree; binary slack for knapsack) the README "Scaling caveats" section says so.
