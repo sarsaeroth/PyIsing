@@ -133,6 +133,24 @@ def test_set_packing():
     assert_matches(sg, len(subsets), cost)
 
 
+def test_set_cover():
+    inst = {'universe': [1, 2, 3, 4, 5],
+            'subsets': [[1, 2, 3], [2, 4], [3, 4], [4, 5], [1, 5]]}
+    sg = SpinGlass()
+    sg.fromSet(inst, 'set_cover')
+
+    def cost(b):
+        covered = set().union(*[set(s) for s, x in zip(inst['subsets'], b) if x], set())
+        return sum(b) if covered >= set(inst['universe']) else None
+
+    assert_matches(sg, 5, cost)
+
+
+def test_set_cover_uncoverable_element():
+    with pytest.raises(InvalidSetError):
+        SpinGlass().fromSet({'universe': [1, 2], 'subsets': [[1]]}, 'set_cover')
+
+
 def sat_cost(inst):
     def cost(b):
         ok = all(any((b[v] == 1) != neg for v, neg in clause) for clause in inst['clauses'])
@@ -346,14 +364,95 @@ def theta_graph():
     return nx.Graph([(0, 1), (1, 2), (2, 0), (1, 3), (3, 2), (3, 4)])
 
 
+@pytest.mark.parametrize('G', [nx.cycle_graph(3), theta_graph(), nx.complete_graph(4)])
+def test_feedback_edge_set_undirected(G):
+    edges = list(G.edges())
+    sg = SpinGlass()
+    sg.fromGraph(G, 'fes')
+
+    def cost(b):
+        rest = nx.Graph()
+        rest.add_nodes_from(G.nodes())
+        rest.add_edges_from(e for e, x in zip(edges, b) if not x)
+        return sum(b) if nx.is_forest(rest) else None
+
+    assert_matches(sg, len(edges), cost)
+
+
 def bowtie_digraph():
     return nx.DiGraph([(0, 1), (1, 2), (2, 0), (2, 3), (3, 4), (4, 2)])
+
+
+def test_feedback_edge_set_directed():
+    G = bowtie_digraph()
+    G.add_edge(1, 0)
+    edges = list(G.edges())
+    sg = SpinGlass()
+    sg.fromGraph(G, 'fes')
+
+    def cost(b):
+        rest = nx.DiGraph()
+        rest.add_nodes_from(G.nodes())
+        rest.add_edges_from(e for e, x in zip(edges, b) if not x)
+        return sum(b) if nx.is_directed_acyclic_graph(rest) else None
+
+    assert_matches(sg, len(edges), cost)
+
+
+@pytest.mark.parametrize('G', [nx.cycle_graph(3), theta_graph(), nx.wheel_graph(5)])
+def test_undirected_feedback_vertex_set(G):
+    nodes = list(G.nodes())
+    sg = SpinGlass()
+    sg.fromGraph(G, 'ufvs')
+
+    def cost(b):
+        rest = G.copy()
+        rest.remove_nodes_from(v for v, x in zip(nodes, b) if x)
+        return sum(b) if rest.number_of_nodes() == 0 or nx.is_forest(rest) else None
+
+    assert_matches(sg, len(nodes), cost)
+
+
+def test_directed_feedback_vertex_set():
+    G = bowtie_digraph()
+    nodes = list(G.nodes())
+    sg = SpinGlass()
+    sg.fromGraph(G, 'dfvs')
+
+    def cost(b):
+        rest = G.copy()
+        rest.remove_nodes_from(v for v, x in zip(nodes, b) if x)
+        return sum(b) if nx.is_directed_acyclic_graph(rest) else None
+
+    assert_matches(sg, len(nodes), cost)
+    assert ground(sg)[1] == {(0, 0, 1, 0, 0)}
 
 
 def weighted(G, weights):
     for (u, v), w in zip(G.edges(), weights):
         G[u][v]['weight'] = w
     return G
+
+
+@pytest.mark.parametrize('G', [
+    weighted(nx.cycle_graph(3), [1, 2, 3]),
+    weighted(theta_graph(), [4, 1, 3, 2, 2, 5]),
+    weighted(nx.Graph([(0, 1), (1, 2), (2, 3), (3, 0), (0, 2)]), [3, 1, 4, 1, 2]),
+])
+def test_minimum_spanning_tree(G):
+    edges = list(G.edges(data='weight'))
+    sg = SpinGlass()
+    sg.fromGraph(G, 'mst')
+
+    def cost(b):
+        tree = nx.Graph()
+        tree.add_nodes_from(G.nodes())
+        tree.add_edges_from((u, v) for (u, v, _), x in zip(edges, b) if x)
+        return sum(w for (_, _, w), x in zip(edges, b) if x) if nx.is_tree(tree) else None
+
+    assert_matches(sg, len(edges), cost)
+    expected = nx.minimum_spanning_tree(G).size(weight='weight')
+    assert ground(sg)[0] == pytest.approx(expected)
 
 
 def test_isomorphism():
@@ -380,6 +479,12 @@ def test_isomorphism_rejects_non_isomorphic():
     sg = SpinGlass()
     sg.fromGraph((nx.path_graph(4), nx.star_graph(3)), 'isomorphism')
     assert ground(sg)[0] > 0
+
+
+def test_non_sortable_node_labels():
+    G = nx.Graph([('a', 1), (1, (2, 3)), ((2, 3), 'a')])
+    for problem in ('fes', 'ufvs', 'mst', 'minimal_maximal_matching', 'clique'):
+        SpinGlass().fromGraph(G, problem)
 
 
 # --------------------------------------------------------------------- BILP

@@ -43,11 +43,11 @@ class InvalidParameterError(Exception):
 
 
 GRAPH_PROBLEMS = (
-    'clique', 'coloring', 'covering', 'hamiltonian', 'partition', 'tsp', 'clique_cover',
-    'minimal_maximal_matching', 'isomorphism',
+    'clique', 'coloring', 'covering', 'fes', 'hamiltonian', 'partition', 'tsp',
+    'clique_cover', 'minimal_maximal_matching', 'mst', 'dfvs', 'ufvs', 'isomorphism',
 )
 SET_PROBLEMS = (
-    'partition', 'exact_cover', 'set_packing', 'sat',
+    'partition', 'exact_cover', 'set_packing', 'set_cover', 'sat',
 )
 
 _DIRECTED_OK = {'hamiltonian', 'hamiltonian_path', 'tsp', 'fes', 'dfvs'}
@@ -477,12 +477,133 @@ class SpinGlass:
                     "use a smaller instance or raise max_constraints.")
         return cycles
 
+    def _graph_fes(self, b, G, kw):
+        # Minimum feedback edge set: every cycle must lose at least one edge.
+        if self._encoding(kw) == 'polynomial':
+            return self._fes_heights(b, G, kw)
+        A = _positive('penalty_A', kw.pop('penalty_A', 2.0))
+        limit = _positive_int('max_constraints', kw.pop('max_constraints', _DEFAULT_MAX_CONSTRAINTS))
+        B = 1.0
+        edges, index = self._edge_index(G)
+        if not edges:
+            raise InvalidGraphError("Graph has no edges.")
+        b.new_vars(len(edges))
+        for e in range(len(edges)):
+            b.add_x(e, B)
+        cycle_sets = [
+            frozenset(index[(c[i], c[(i + 1) % len(c)])] for i in range(len(c)))
+            for c in self._cycles(G, limit)
+        ]
+        for cycle in _minimal_sets(cycle_sets):
+            b.at_least_one(sorted(cycle), A)
+        return len(edges), {'penalty_A': A}
+
+    def _feedback_vertex_set(self, b, G, kw):
+        A = _positive('penalty_A', kw.pop('penalty_A', 2.0))
+        limit = _positive_int('max_constraints', kw.pop('max_constraints', _DEFAULT_MAX_CONSTRAINTS))
+        B = 1.0
+        nodes = list(G.nodes())
+        idx = {v: i for i, v in enumerate(nodes)}
+        b.new_vars(len(nodes))
+        for i in range(len(nodes)):
+            b.add_x(i, B)
+        cycle_sets = [frozenset(idx[v] for v in c) for c in self._cycles(G, limit)]
+        for cycle in _minimal_sets(cycle_sets):
+            b.at_least_one(sorted(cycle), A)
+        return len(nodes), {'penalty_A': A}
+
     @staticmethod
     def _encoding(kw):
         encoding = kw.pop('encoding', 'enumerate')
         if encoding not in _ENCODINGS:
             raise InvalidParameterError(f"encoding must be one of {_ENCODINGS}, got {encoding!r}.")
         return encoding
+
+    def _graph_dfvs(self, b, G, kw):
+        if self._encoding(kw) == 'enumerate':
+            return self._feedback_vertex_set(b, G, kw)
+        # Lucas 8.3: y_v = vertex removed, h[v, i] = kept vertex v has height i.
+        #   A sum_v (1 - y_v - sum_i h[v, i])^2 + A sum_{u->v} sum_{i >= j} h[u, i] h[v, j]
+        #   + B sum_v y_v,  A > B.  n + n * num_heights qubits.
+        A = _positive('penalty_A', kw.pop('penalty_A', 2.0))
+        B = 1.0
+        nodes = list(G.nodes())
+        idx = {v: i for i, v in enumerate(nodes)}
+        n = len(nodes)
+        levels = _positive_int('num_heights', kw.pop('num_heights', n))
+        b.new_vars(n)
+        height = [b.new_vars(levels) for _ in range(n)]
+        for v in range(n):
+            b.add_x(v, B)
+            b.add_square((1.0, {v: -1.0, **{q: -1.0 for q in height[v]}}), A)
+        for u, v in G.edges():
+            for i in range(levels):
+                for j in range(i + 1):
+                    b.add_xx(height[idx[u]][i], height[idx[v]][j], A)
+        return n, {'penalty_A': A, 'encoding': 'polynomial'}
+
+    def _graph_ufvs(self, b, G, kw):
+        if self._encoding(kw) == 'enumerate':
+            return self._feedback_vertex_set(b, G, kw)
+        # Maximum induced forest via depths (in the spirit of Lucas 8.4). With
+        # kept_v = sum_d x[v][d] and link_e = sum of parent variables on edge e:
+        #   B sum_v (1 - kept_v)                      vertices removed
+        #   + C sum_{uv in E} (kept_u kept_v - link_uv)  every surviving edge is a tree edge
+        #   + A * (depth structure),  A >> C > B.
+        C = _positive('penalty_A', kw.pop('penalty_A', 2.0))
+        B = 1.0
+        max_degree = max((d for _, d in G.degree()), default=0)
+        A = 2 * C * (max_degree + 1)
+        levels = self._max_depth(G, kw)
+        nodes = list(G.nodes())
+        x, z = self._depth_structure(b, G, A, levels, set(), single_root=False)
+        for v in nodes:
+            b.add_constant(B)
+            for q in x[v]:
+                b.add_x(q, -B)
+        for u, v in G.edges():
+            b.add_product((0.0, {q: 1.0 for q in x[u]}), (0.0, {q: 1.0 for q in x[v]}), C)
+        for var in z.values():
+            b.add_x(var, -C)
+        return b.num_vars, {'penalty_A': C, 'encoding': 'polynomial',
+                            'vertex_qubits': {i: list(x[v]) for i, v in enumerate(nodes)}}
+
+    def _graph_mst(self, b, G, kw):
+        # B sum w_e x_e + A (sum x_e - (n - 1))^2
+        #   + A sum_cycles (sum_{e in C} x_e + slack - (|C| - 1))^2
+        # Optional max_degree adds A (sum_{e at v} x_e + slack - max_degree)^2 per
+        # vertex (Lucas 8.1, the NP-hard degree-constrained variant).
+        if not nx.is_connected(G):
+            raise InvalidGraphError("MST requires a connected graph.")
+        if self._encoding(kw) == 'polynomial':
+            return self._tree_polynomial(b, G, kw, G.nodes(), {})
+        limit = _positive_int('max_constraints', kw.pop('max_constraints', _DEFAULT_MAX_CONSTRAINTS))
+        max_degree = kw.pop('max_degree', None)
+        edges, index = self._edge_index(G)
+        if not edges:
+            raise InvalidGraphError("Graph has no edges.")
+        B = 1.0
+        total = sum(abs(self._weight(d)) for _, _, d in edges)
+        A = _positive('penalty_A', kw.pop('penalty_A', B * total + 1))
+        n = G.number_of_nodes()
+        b.new_vars(len(edges))
+        for e, (_, _, data) in enumerate(edges):
+            b.add_x(e, B * self._weight(data))
+        b.add_square((-(n - 1.0), {e: 1.0 for e in range(len(edges))}), A)
+        for c in self._cycles(G, limit):
+            cycle = sorted({index[(c[i], c[(i + 1) % len(c)])] for i in range(len(c))})
+            terms = {e: 1.0 for e in cycle}
+            for s, coeff in b.slack(len(cycle) - 1).items():
+                terms[s] = float(coeff)
+            b.add_square((-(len(cycle) - 1.0), terms), A)
+        if max_degree is not None:
+            max_degree = _positive_int('max_degree', max_degree)
+            for v in G.nodes():
+                terms = {index[(v, u)]: 1.0 for u in G.neighbors(v)}
+                for s, coeff in b.slack(max_degree).items():
+                    terms[s] = float(coeff)
+                b.add_square((-float(max_degree), terms), A)
+        return len(edges), {'penalty_A': A}
 
     def _graph_isomorphism(self, b, G, kw):
         # x[u, v] at qubit u * n + v: vertex u of G1 maps to vertex v of G2.
@@ -580,6 +701,24 @@ class SpinGlass:
         for i, j in combinations(range(len(subsets)), 2):
             if subsets[i] & subsets[j]:
                 b.add_xx(i, j, A)
+        return len(subsets), {'penalty_A': A}
+
+    def _set_set_cover(self, b, S, kw):
+        # Minimum set cover: B sum x_i + A sum_alpha (sum_{i ni alpha} x_i - 1 - slack)^2.
+        universe, subsets = self._subset_instance(S, "Set cover")
+        A = _positive('penalty_A', kw.pop('penalty_A', 2.0))
+        B = 1.0
+        b.new_vars(len(subsets))
+        for i in range(len(subsets)):
+            b.add_x(i, B)
+        groups = []
+        for alpha in universe:
+            containing = frozenset(i for i, s in enumerate(subsets) if alpha in s)
+            if not containing:
+                raise InvalidSetError(f"Element {alpha!r} is not in any subset.")
+            groups.append(containing)
+        for group in _minimal_sets(groups):
+            b.at_least_one(sorted(group), A)
         return len(subsets), {'penalty_A': A}
 
     def _set_sat(self, b, S, kw):
