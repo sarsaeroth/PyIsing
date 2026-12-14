@@ -48,7 +48,7 @@ GRAPH_PROBLEMS = (
     'isomorphism',
 )
 SET_PROBLEMS = (
-    'partition', 'exact_cover', 'set_packing', 'set_cover', 'sat',
+    'partition', 'exact_cover', 'set_packing', 'set_cover', 'sat', 'knapsack',
 )
 
 _DIRECTED_OK = {'hamiltonian', 'hamiltonian_path', 'tsp', 'fes', 'dfvs'}
@@ -808,6 +808,30 @@ class SpinGlass:
                 b.add_product(false[1], w, -2 * P)
                 b.add_product(w, (1.0, {}), 3 * P)
         return n, {'penalty_A': A0}
+
+    def _set_knapsack(self, b, S, kw):
+        # -B sum v_i x_i + A (sum w_i x_i + slack - capacity)^2, A > B max(v).
+        if not isinstance(S, dict):
+            raise InvalidSetError("Knapsack requires dict with 'weights', 'values', 'capacity'.")
+        weights = _nonneg_ints('weights', S.get('weights', []), InvalidSetError)
+        values = list(S.get('values', []))
+        capacity = _nonneg_ints('capacity', [S.get('capacity', 0)], InvalidSetError)[0]
+        if not weights or len(weights) != len(values):
+            raise InvalidSetError("Knapsack 'weights' and 'values' must be non-empty and equal length.")
+        if any(w == 0 for w in weights) or any(v < 0 for v in values):
+            raise InvalidSetError("Knapsack needs positive weights and non-negative values.")
+        B = 1.0
+        A = _positive('penalty_A', kw.pop('penalty_A', B * max(values) + 1))
+        n = len(weights)
+        b.new_vars(n)
+        for i in range(n):
+            b.add_x(i, -B * values[i])
+        terms = {i: float(w) for i, w in enumerate(weights)}
+        for s, coeff in b.slack(capacity).items():
+            terms[s] = float(coeff)
+        b.add_square((-float(capacity), terms), A)
+        return n, {'penalty_A': A}
+
 
     # ------------------------------------------------------------------
     # Binary integer linear programming

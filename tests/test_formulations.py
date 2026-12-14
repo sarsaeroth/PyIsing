@@ -186,6 +186,23 @@ def test_sat_counts_violated_clauses_when_unsatisfiable():
     assert ground(sg)[0] == pytest.approx(1)
 
 
+@pytest.mark.parametrize('inst', [
+    {'weights': [2, 3, 4, 5], 'values': [3, 4, 5, 6], 'capacity': 7},
+    {'weights': [1, 2, 3], 'values': [6, 10, 12], 'capacity': 5},
+    {'weights': [4, 5], 'values': [1, 1], 'capacity': 3},
+])
+def test_knapsack(inst):
+    sg = SpinGlass()
+    sg.fromSet(inst, 'knapsack')
+
+    def cost(b):
+        if sum(w * x for w, x in zip(inst['weights'], b)) > inst['capacity']:
+            return None
+        return -sum(v * x for v, x in zip(inst['values'], b))
+
+    assert_matches(sg, len(inst['weights']), cost)
+
+
 # ----------------------------------------------------------- graph problems
 
 def tri_tail():
