@@ -43,10 +43,10 @@ class InvalidParameterError(Exception):
 
 
 GRAPH_PROBLEMS = (
-    'covering',
+    'coloring', 'covering', 'hamiltonian', 'tsp', 'clique_cover', 'isomorphism',
 )
 SET_PROBLEMS = (
-    'partition', 'sat',
+    'partition', 'exact_cover', 'set_packing', 'sat',
 )
 
 _DIRECTED_OK = {'hamiltonian', 'hamiltonian_path', 'tsp', 'fes', 'dfvs'}
@@ -318,6 +318,20 @@ class SpinGlass:
     def _weight(data):
         return data.get('weight', 1)
 
+    def _graph_coloring(self, b, G, kw):
+        k = _positive_int('k', kw.pop('k', 3))
+        A = _positive('penalty_A', kw.pop('penalty_A', 2.0))
+        nodes = list(G.nodes())
+        idx = {v: i for i, v in enumerate(nodes)}
+        n = len(nodes)
+        b.new_vars(n * k)
+        for v in range(n):
+            b.one_hot([v * k + c for c in range(k)], A)
+        for u, v in G.edges():
+            for c in range(k):
+                b.add_xx(idx[u] * k + c, idx[v] * k + c, A)
+        return n * k, {'penalty_A': A, 'k': k}
+
     def _graph_covering(self, b, G, kw):
         # Minimum vertex cover: B sum x_v + A sum_{uv} (1 - x_u)(1 - x_v), A > B.
         A = _positive('penalty_A', kw.pop('penalty_A', 2.0))
@@ -330,6 +344,60 @@ class SpinGlass:
         for u, v in G.edges():
             b.add_product((1.0, {idx[u]: -1.0}), (1.0, {idx[v]: -1.0}), A)
         return len(nodes), {'penalty_A': A}
+
+    def _tour_constraints(self, b, G, A, cyclic=True):
+        nodes = list(G.nodes())
+        n = len(nodes)
+        b.new_vars(n * n)
+        for v in range(n):
+            b.one_hot([v * n + p for p in range(n)], A)
+        for p in range(n):
+            b.one_hot([v * n + p for v in range(n)], A)
+        for p in range(n if cyclic else n - 1):
+            p_next = (p + 1) % n
+            for u in range(n):
+                for v in range(n):
+                    if u != v and not G.has_edge(nodes[u], nodes[v]):
+                        b.add_xx(u * n + p, v * n + p_next, A)
+        return nodes, n
+
+    def _graph_hamiltonian(self, b, G, kw):
+        # x[v, p] at qubit v * n + p: vertex v is visited at position p.
+        A = _positive('penalty_A', kw.pop('penalty_A', 1.0))
+        nodes, n = self._tour_constraints(b, G, A)
+        return n * n, {'penalty_A': A}
+
+    def _graph_tsp(self, b, G, kw):
+        weights = [self._weight(d) for _, _, d in G.edges(data=True)]
+        if any(w < 0 for w in weights):
+            raise InvalidGraphError("TSP requires non-negative edge weights.")
+        n = G.number_of_nodes()
+        B = 1.0
+        A = _positive('penalty_A', kw.pop('penalty_A', B * max(weights, default=1) * n + 1))
+        nodes, n = self._tour_constraints(b, G, A)
+        idx = {v: i for i, v in enumerate(nodes)}
+        for u, v, data in G.edges(data=True):
+            w = B * self._weight(data)
+            for p in range(n):
+                p_next = (p + 1) % n
+                b.add_xx(idx[u] * n + p, idx[v] * n + p_next, w)
+                if not G.is_directed() and n > 2:
+                    b.add_xx(idx[v] * n + p, idx[u] * n + p_next, w)
+        return n * n, {'penalty_A': A}
+
+    def _graph_clique_cover(self, b, G, kw):
+        k = _positive_int('k', kw.pop('k', 2))
+        A = _positive('penalty_A', kw.pop('penalty_A', 2.0))
+        nodes = list(G.nodes())
+        n = len(nodes)
+        b.new_vars(n * k)
+        for v in range(n):
+            b.one_hot([v * k + c for c in range(k)], A)
+        for i, j in combinations(range(n), 2):
+            if not G.has_edge(nodes[i], nodes[j]):
+                for c in range(k):
+                    b.add_xx(i * k + c, j * k + c, A)
+        return n * k, {'penalty_A': A, 'k': k}
 
     @staticmethod
     def _edge_index(G):
@@ -358,6 +426,29 @@ class SpinGlass:
         if encoding not in _ENCODINGS:
             raise InvalidParameterError(f"encoding must be one of {_ENCODINGS}, got {encoding!r}.")
         return encoding
+
+    def _graph_isomorphism(self, b, G, kw):
+        # x[u, v] at qubit u * n + v: vertex u of G1 maps to vertex v of G2.
+        G1, G2 = G
+        A = _positive('penalty_A', kw.pop('penalty_A', 1.0))
+        n = G1.number_of_nodes()
+        if n != G2.number_of_nodes():
+            raise InvalidGraphError("Graphs must have same number of vertices.")
+        nodes1 = list(G1.nodes())
+        nodes2 = list(G2.nodes())
+        b.new_vars(n * n)
+        for u in range(n):
+            b.one_hot([u * n + v for v in range(n)], A)
+        for v in range(n):
+            b.one_hot([u * n + v for u in range(n)], A)
+        for u1, u2 in combinations(range(n), 2):
+            edge1 = G1.has_edge(nodes1[u1], nodes1[u2])
+            for v1 in range(n):
+                for v2 in range(n):
+                    if v1 != v2 and edge1 != G2.has_edge(nodes2[v1], nodes2[v2]):
+                        b.add_xx(u1 * n + v1, u2 * n + v2, A)
+        return n * n, {'penalty_A': A}
+
 
     # -- additional graph problems ------------------------------------------
 
@@ -412,6 +503,27 @@ class SpinGlass:
             raise InvalidSetError(f"{name} requires at least one subset.")
         universe = list(dict.fromkeys(S.get('universe') or sorted(set().union(*subsets), key=repr)))
         return universe, subsets
+
+    def _set_exact_cover(self, b, S, kw):
+        universe, subsets = self._subset_instance(S, "Exact cover")
+        A = _positive('penalty_A', kw.pop('penalty_A', 1.0))
+        b.new_vars(len(subsets))
+        for alpha in universe:
+            b.one_hot([i for i, s in enumerate(subsets) if alpha in s], A)
+        return len(subsets), {'penalty_A': A}
+
+    def _set_set_packing(self, b, S, kw):
+        # Maximum set packing: -B sum x_i + A sum_{overlapping pairs} x_i x_j, A > B.
+        _, subsets = self._subset_instance(S, "Set packing")
+        A = _positive('penalty_A', kw.pop('penalty_A', 2.0))
+        B = 1.0
+        b.new_vars(len(subsets))
+        for i in range(len(subsets)):
+            b.add_x(i, -B)
+        for i, j in combinations(range(len(subsets)), 2):
+            if subsets[i] & subsets[j]:
+                b.add_xx(i, j, A)
+        return len(subsets), {'penalty_A': A}
 
     def _set_sat(self, b, S, kw):
         # Weighted MAX-SAT: A * weight per violated clause ('weights' is optional,

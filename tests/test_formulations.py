@@ -97,6 +97,34 @@ EXACT_COVER = {'universe': [1, 2, 3, 4, 5, 6, 7],
                'subsets': [[1, 4, 7], [1, 4], [4, 5, 7], [3, 5, 6], [2, 3, 6, 7], [2, 7]]}
 
 
+def test_exact_cover():
+    subsets = EXACT_COVER['subsets']
+    sg = SpinGlass()
+    sg.fromSet(EXACT_COVER, 'exact_cover')
+
+    def cost(b):
+        ok = all(sum(b[i] for i, s in enumerate(subsets) if a in s) == 1
+                 for a in EXACT_COVER['universe'])
+        return 0 if ok else None
+
+    assert_matches(sg, len(subsets), cost)
+    assert ground(sg) == (pytest.approx(0), {(0, 1, 0, 1, 0, 1)})
+
+
+def test_set_packing():
+    subsets = [{1, 2}, {2, 3}, {3, 4}, {4, 5}, {1, 5}, {6}]
+    sg = SpinGlass()
+    sg.fromSet({'subsets': subsets}, 'set_packing')
+
+    def cost(b):
+        chosen = [s for s, x in zip(subsets, b) if x]
+        if any(s & t for s, t in combinations(chosen, 2)):
+            return None
+        return -len(chosen)
+
+    assert_matches(sg, len(subsets), cost)
+
+
 def sat_cost(inst):
     def cost(b):
         ok = all(any((b[v] == 1) != neg for v, neg in clause) for clause in inst['clauses'])
@@ -151,6 +179,44 @@ def test_vertex_cover(G):
     assert_matches(sg, len(nodes), cost)
 
 
+@pytest.mark.parametrize('G,k', [(nx.cycle_graph(4), 2), (nx.path_graph(3), 3),
+                                 (nx.complete_graph(3), 3)])
+def test_coloring(G, k):
+    n = G.number_of_nodes()
+    sg = SpinGlass()
+    sg.fromGraph(G, 'coloring', k=k)
+
+    def cost(b):
+        colors = one_hot_rows(b, n, k)
+        if colors is None or any(colors[u] == colors[v] for u, v in G.edges()):
+            return None
+        return 0
+
+    assert_matches(sg, n * k, cost)
+    assert ground(sg)[0] == pytest.approx(0)
+
+
+def test_coloring_infeasible_has_positive_energy():
+    sg = SpinGlass()
+    sg.fromGraph(nx.complete_graph(3), 'coloring', k=2)
+    assert ground(sg)[0] > 0
+
+
+def test_clique_cover():
+    G = nx.Graph([(0, 1), (1, 2), (0, 2), (3, 4), (4, 5), (3, 5), (2, 3)])
+    sg = SpinGlass()
+    sg.fromGraph(G, 'clique_cover', k=2)
+
+    def cost(b):
+        groups = one_hot_rows(b, 6, 2)
+        if groups is None:
+            return None
+        ok = all(G.has_edge(u, v) for u, v in combinations(range(6), 2) if groups[u] == groups[v])
+        return 0 if ok else None
+
+    assert_matches(sg, 12, cost)
+
+
 def tour_from(bits, n):
     """Tour (vertex index per position) from x[v, p] at v * n + p, or None."""
     positions = one_hot_rows(bits, n, n)
@@ -160,6 +226,61 @@ def tour_from(bits, n):
     for v, p in enumerate(positions):
         tour[p] = v
     return tour
+
+
+@pytest.mark.parametrize('G', [
+    nx.cycle_graph(4),
+    nx.DiGraph([(0, 1), (1, 2), (2, 0), (0, 2)]),
+])
+def test_hamiltonian_cycle(G):
+    n = G.number_of_nodes()
+    sg = SpinGlass()
+    sg.fromGraph(G, 'hamiltonian')
+
+    def cost(b):
+        tour = tour_from(b, n)
+        if tour is None:
+            return None
+        return 0 if all(G.has_edge(tour[i], tour[(i + 1) % n]) for i in range(n)) else None
+
+    assert_matches(sg, n * n, cost)
+    assert ground(sg)[0] == pytest.approx(0)
+
+
+def test_hamiltonian_cycle_absent():
+    sg = SpinGlass()
+    sg.fromGraph(nx.path_graph(3), 'hamiltonian')
+    assert ground(sg)[0] > 0
+
+
+def test_tsp():
+    G = nx.complete_graph(4)
+    for (u, v), w in zip(G.edges(), [1, 5, 9, 9, 5, 1]):
+        G[u][v]['weight'] = w
+    G.remove_edge(0, 3)
+    sg = SpinGlass()
+    sg.fromGraph(G, 'tsp')
+
+    def cost(b):
+        tour = tour_from(b, 4)
+        if tour is None:
+            return None
+        if not all(G.has_edge(tour[i], tour[(i + 1) % 4]) for i in range(4)):
+            return None
+        return sum(G[tour[i]][tour[(i + 1) % 4]]['weight'] for i in range(4))
+
+    assert_matches(sg, 16, cost)
+    best = min(c for c in (cost(tuple(int(p == q) for q in perm for p in range(4)))
+                           for perm in permutations(range(4))) if c is not None)
+    assert ground(sg)[0] == pytest.approx(best)
+
+
+def test_tsp_directed():
+    G = nx.DiGraph()
+    G.add_weighted_edges_from([(0, 1, 1), (1, 2, 1), (2, 0, 1), (0, 2, 5), (2, 1, 5), (1, 0, 5)])
+    sg = SpinGlass()
+    sg.fromGraph(G, 'tsp')
+    assert ground(sg)[0] == pytest.approx(3)
 
 
 def theta_graph():
@@ -175,6 +296,32 @@ def weighted(G, weights):
     for (u, v), w in zip(G.edges(), weights):
         G[u][v]['weight'] = w
     return G
+
+
+def test_isomorphism():
+    G1 = nx.path_graph(4)
+    G2 = nx.Graph([(2, 0), (0, 3), (3, 1)])
+    G2.add_nodes_from(range(4))
+    nodes2 = list(G2.nodes())
+    sg = SpinGlass()
+    sg.fromGraph((G1, G2), 'isomorphism')
+
+    def cost(b):
+        image = one_hot_rows(b, 4, 4)
+        if image is None or len(set(image)) != 4:
+            return None
+        ok = all(G1.has_edge(u, v) == G2.has_edge(nodes2[image[u]], nodes2[image[v]])
+                 for u, v in combinations(range(4), 2))
+        return 0 if ok else None
+
+    assert_matches(sg, 16, cost)
+    assert ground(sg)[0] == pytest.approx(0)
+
+
+def test_isomorphism_rejects_non_isomorphic():
+    sg = SpinGlass()
+    sg.fromGraph((nx.path_graph(4), nx.star_graph(3)), 'isomorphism')
+    assert ground(sg)[0] > 0
 
 
 # --------------------------------------------------------------------- BILP
