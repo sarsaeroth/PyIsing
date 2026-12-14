@@ -455,6 +455,28 @@ def test_minimum_spanning_tree(G):
     assert ground(sg)[0] == pytest.approx(expected)
 
 
+@pytest.mark.parametrize('G,terminals', [
+    (nx.path_graph(3), [0, 2]),
+    (weighted(nx.cycle_graph(5), [1, 1, 1, 1, 1]), [0, 2, 3]),
+    (weighted(nx.star_graph(3), [2, 1, 3]), [1, 2, 3]),
+    (weighted(nx.Graph([(0, 1), (1, 2), (2, 3), (3, 0), (0, 2)]), [1, 1, 1, 1, 3]), [0, 2]),
+])
+def test_steiner_tree(G, terminals):
+    edges = list(G.edges(data=True))
+    sg = SpinGlass()
+    sg.fromGraph(G, 'steiner_tree', terminals=terminals)
+
+    def cost(b):
+        sub = nx.Graph()
+        sub.add_nodes_from(terminals)
+        sub.add_edges_from((u, v) for (u, v, _), x in zip(edges, b) if x)
+        if not all(nx.has_path(sub, terminals[0], t) for t in terminals[1:]):
+            return None
+        return sum(d.get('weight', 1) for (_, _, d), x in zip(edges, b) if x)
+
+    assert_matches(sg, len(edges), cost)
+
+
 def test_isomorphism():
     G1 = nx.path_graph(4)
     G2 = nx.Graph([(2, 0), (0, 3), (3, 1)])

@@ -44,7 +44,8 @@ class InvalidParameterError(Exception):
 
 GRAPH_PROBLEMS = (
     'clique', 'coloring', 'covering', 'fes', 'hamiltonian', 'partition', 'tsp',
-    'clique_cover', 'minimal_maximal_matching', 'mst', 'dfvs', 'ufvs', 'isomorphism',
+    'clique_cover', 'minimal_maximal_matching', 'mst', 'steiner_tree', 'dfvs', 'ufvs',
+    'isomorphism',
 )
 SET_PROBLEMS = (
     'partition', 'exact_cover', 'set_packing', 'set_cover', 'sat',
@@ -604,6 +605,55 @@ class SpinGlass:
                     terms[s] = float(coeff)
                 b.add_square((-float(max_degree), terms), A)
         return len(edges), {'penalty_A': A}
+
+    def _graph_steiner_tree(self, b, G, kw):
+        # B sum w_e x_e + A sum_cuts (sum_{e in cut} x_e - 1 - slack)^2 over every
+        # minimal edge cut separating two terminals. Positive weights make the
+        # optimum a tree.
+        nodes = list(G.nodes())
+        terminals = list(dict.fromkeys(kw.pop('terminals', nodes)))
+        if not terminals or any(t not in G for t in terminals):
+            raise InvalidParameterError("terminals must be a non-empty list of graph nodes.")
+        edges, _ = self._edge_index(G)
+        if not edges:
+            raise InvalidGraphError("Graph has no edges.")
+        if any(self._weight(d) <= 0 for _, _, d in edges):
+            raise InvalidGraphError("Steiner tree requires positive edge weights.")
+        component = nx.node_connected_component(G, terminals[0])
+        if any(t not in component for t in terminals):
+            raise InvalidGraphError("Terminals are not all in one connected component.")
+        if self._encoding(kw) == 'polynomial':
+            return self._tree_polynomial(b, G, kw, terminals, {'terminals': terminals})
+        limit = _positive_int('max_constraints', kw.pop('max_constraints', _DEFAULT_MAX_CONSTRAINTS))
+        B = 1.0
+        total = sum(self._weight(d) for _, _, d in edges)
+        A = _positive('penalty_A', kw.pop('penalty_A', B * total + 1))
+        b.new_vars(len(edges))
+        for e, (_, _, data) in enumerate(edges):
+            b.add_x(e, B * self._weight(data))
+
+        root = terminals[0]
+        other_terminals = set(terminals[1:])
+        free = [v for v in component if v != root]
+        cuts = set()
+        if other_terminals:
+            for size in range(len(free)):
+                for extra in combinations(free, size):
+                    side = {root, *extra}
+                    if other_terminals <= side:
+                        continue
+                    rest = component - side
+                    if not nx.is_connected(G.subgraph(side)) or not nx.is_connected(G.subgraph(rest)):
+                        continue
+                    cuts.add(frozenset(e for e, (u, v, _) in enumerate(edges)
+                                       if (u in side) != (v in side)))
+                    if len(cuts) > limit:
+                        raise InvalidParameterError(
+                            f"More than max_constraints={limit} terminal cuts; "
+                            "use a smaller instance or raise max_constraints.")
+        for cut in sorted(cuts, key=sorted):
+            b.at_least_one(sorted(cut), A)
+        return len(edges), {'penalty_A': A, 'terminals': terminals}
 
     def _graph_isomorphism(self, b, G, kw):
         # x[u, v] at qubit u * n + v: vertex u of G1 maps to vertex v of G2.
