@@ -46,7 +46,8 @@ GRAPH_PROBLEMS = (
     'clique', 'coloring', 'covering', 'fes', 'hamiltonian', 'partition', 'tsp',
     'clique_cover', 'minimal_maximal_matching', 'mst', 'steiner_tree', 'dfvs', 'ufvs',
     'isomorphism', 'independent_set', 'hamiltonian_path', 'chromatic_number', 'max_cut',
-    'max_k_cut', 'dominating_set', 'linear_arrangement', 'burning',
+    'max_k_cut', 'dominating_set', 'linear_arrangement', 'burning', 'metric_dimension',
+    'zero_forcing', 'power_domination',
 )
 SET_PROBLEMS = (
     'partition', 'exact_cover', 'set_packing', 'set_cover', 'sat', 'knapsack',
@@ -905,6 +906,89 @@ class SpinGlass:
                      if dist[u].get(v, n) <= k - 1 - i]
             b.at_least_one(reach, A, max_total=k)
         return n * k, {'penalty_A': A, 'k': k}
+
+    def _graph_metric_dimension(self, b, G, kw):
+        # Smallest resolving set: for every pair u != v some chosen s has
+        # d(s, u) != d(s, v).  B sum x_s + A sum_pairs (sum_{s resolves} x_s - 1 - slack)^2.
+        if not nx.is_connected(G):
+            raise InvalidGraphError("metric_dimension requires a connected graph.")
+        A = _positive('penalty_A', kw.pop('penalty_A', 2.0))
+        B = 1.0
+        nodes = list(G.nodes())
+        dist = dict(nx.all_pairs_shortest_path_length(G))
+        b.new_vars(len(nodes))
+        for i in range(len(nodes)):
+            b.add_x(i, B)
+        groups = [frozenset(i for i, s in enumerate(nodes) if dist[s][u] != dist[s][v])
+                  for u, v in combinations(nodes, 2)]
+        for group in _minimal_sets(groups):
+            b.at_least_one(sorted(group), A)
+        return len(nodes), {'penalty_A': A}
+
+    def _forcing_layers(self, b, G, A, initial, steps):
+        """Colour-change (zero forcing) rule over ``steps`` synchronous rounds.
+
+        blue[v][t] = v is blue after t rounds (blue[v][0] = initial[v]);
+        f[(u, v, t)] = u forces v in round t + 1, allowed only when u and all
+        its other neighbours are blue after round t. Every vertex must be blue
+        at the end. All penalties are non-negative.
+        """
+        nodes = list(G.nodes())
+        blue = {v: [initial[v]] + b.new_vars(steps) for v in nodes}
+        for t in range(steps):
+            force = {}
+            for u in nodes:
+                for v in G.neighbors(u):
+                    f = b.new_vars(1)[0]
+                    force[(u, v)] = f
+                    for w in [u, *(w for w in G.neighbors(u) if w != v)]:
+                        b.add_product((0.0, {f: 1.0}), (1.0, {blue[w][t]: -1.0}), A)
+            for v in nodes:
+                terms = {blue[v][t + 1]: 1.0, blue[v][t]: -1.0}
+                for u in G.neighbors(v):
+                    terms[force[(u, v)]] = -1.0
+                b.add_square((0.0, terms), A)
+        for v in nodes:
+            b.add_product((1.0, {blue[v][steps]: -1.0}), (1.0, {}), A)
+
+    def _graph_zero_forcing(self, b, G, kw):
+        # Minimum zero forcing set that colours the graph within `steps` rounds:
+        # B sum_v blue[v][0] + A * (forcing rules), A > B.
+        A = _positive('penalty_A', kw.pop('penalty_A', 2.0))
+        B = 1.0
+        nodes = list(G.nodes())
+        steps = _positive_int('steps', kw.pop('steps', max(len(nodes) - 1, 1)))
+        start = b.new_vars(len(nodes))
+        for q in start:
+            b.add_x(q, B)
+        self._forcing_layers(b, G, A, dict(zip(nodes, start)), steps)
+        return len(nodes), {'penalty_A': A, 'steps': steps}
+
+    def _graph_power_domination(self, b, G, kw):
+        # Minimum power dominating set (PMU placement): chosen vertices observe
+        # their closed neighbourhoods, then the zero forcing rule propagates for
+        # `steps` rounds.  B sum_v s_v + A sum_v (sum_{u in N[v]} s_u - blue[v][0] - slack)^2
+        # + A * (forcing rules), A > B.
+        A = _positive('penalty_A', kw.pop('penalty_A', 2.0))
+        B = 1.0
+        nodes = list(G.nodes())
+        idx = {v: i for i, v in enumerate(nodes)}
+        steps = kw.pop('steps', max(len(nodes) - 1, 1))
+        if not isinstance(steps, Integral) or isinstance(steps, bool) or steps < 0:
+            raise InvalidParameterError(f"steps must be a non-negative integer, got {steps!r}.")
+        chosen = b.new_vars(len(nodes))
+        for q in chosen:
+            b.add_x(q, B)
+        observed = dict(zip(nodes, b.new_vars(len(nodes))))
+        for v in nodes:
+            terms = {chosen[idx[u]]: 1.0 for u in [v, *G.neighbors(v)]}
+            size = len(terms)
+            terms[observed[v]] = -1.0
+            for s, coeff in b.slack(size).items():
+                terms[s] = -float(coeff)
+            b.add_square((0.0, terms), A)
+        self._forcing_layers(b, G, A, observed, int(steps))
+        return len(nodes), {'penalty_A': A, 'steps': int(steps)}
 
     # ------------------------------------------------------------------
     # Set / number problems

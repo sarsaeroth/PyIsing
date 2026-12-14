@@ -501,6 +501,24 @@ def test_from_ising_and_sk():
 
 # ------------------------------------- problems with no published QUBO found
 
+@pytest.mark.parametrize('G,expected', [(nx.path_graph(4), 1), (nx.cycle_graph(4), 2),
+                                        (nx.complete_graph(4), 3), (nx.star_graph(3), 2),
+                                        (nx.cycle_graph(5), 2), (tri_tail(), 2)])
+def test_metric_dimension(G, expected):
+    nodes = list(G.nodes())
+    dist = dict(nx.all_pairs_shortest_path_length(G))
+    sg = SpinGlass()
+    sg.fromGraph(G, 'metric_dimension')
+
+    def cost(b):
+        chosen = [v for v, x in zip(nodes, b) if x]
+        codes = {tuple(dist[s][v] for s in chosen) for v in nodes}
+        return sum(b) if len(codes) == len(nodes) else None
+
+    assert_matches(sg, len(nodes), cost)
+    assert ground(sg)[0] == pytest.approx(expected)
+
+
 def forces_everything(G, blue, steps):
     blue = set(blue)
     for _ in range(steps):
@@ -513,3 +531,36 @@ def forces_everything(G, blue, steps):
     return len(blue) == G.number_of_nodes()
 
 
+@pytest.mark.parametrize('G,steps,expected', [
+    (nx.path_graph(3), 2, 1), (nx.path_graph(3), 1, 2), (nx.cycle_graph(3), 1, 2),
+    (nx.cycle_graph(4), 1, 2), (nx.star_graph(3), 1, 3),
+])
+def test_zero_forcing(G, steps, expected):
+    nodes = list(G.nodes())
+    sg = SpinGlass()
+    sg.fromGraph(G, 'zero_forcing', steps=steps)
+
+    def cost(b):
+        blue = [v for v, x in zip(nodes, b) if x]
+        return sum(b) if forces_everything(G, blue, steps) else None
+
+    assert_matches(sg, len(nodes), cost)
+    assert ground(sg)[0] == pytest.approx(expected)
+
+
+@pytest.mark.parametrize('G,steps,expected', [
+    (nx.path_graph(3), 1, 1), (nx.cycle_graph(3), 1, 1), (nx.path_graph(4), 0, 2),
+    (nx.star_graph(3), 0, 1),
+])
+def test_power_domination(G, steps, expected):
+    nodes = list(G.nodes())
+    sg = SpinGlass()
+    sg.fromGraph(G, 'power_domination', steps=steps)
+
+    def cost(b):
+        chosen = [v for v, x in zip(nodes, b) if x]
+        observed = set(chosen) | {w for v in chosen for w in G.neighbors(v)}
+        return sum(b) if forces_everything(G, observed, steps) else None
+
+    assert_matches(sg, len(nodes), cost)
+    assert ground(sg)[0] == pytest.approx(expected)
