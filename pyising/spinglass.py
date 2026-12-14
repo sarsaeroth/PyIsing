@@ -45,10 +45,12 @@ class InvalidParameterError(Exception):
 GRAPH_PROBLEMS = (
     'clique', 'coloring', 'covering', 'fes', 'hamiltonian', 'partition', 'tsp',
     'clique_cover', 'minimal_maximal_matching', 'mst', 'steiner_tree', 'dfvs', 'ufvs',
-    'isomorphism', 'independent_set', 'hamiltonian_path', 'chromatic_number',
+    'isomorphism', 'independent_set', 'hamiltonian_path', 'chromatic_number', 'max_cut',
+    'max_k_cut', 'dominating_set', 'linear_arrangement', 'burning',
 )
 SET_PROBLEMS = (
     'partition', 'exact_cover', 'set_packing', 'set_cover', 'sat', 'knapsack',
+    'subset_sum', 'multiway_partition', 'bin_packing',
 )
 
 _DIRECTED_OK = {'hamiltonian', 'hamiltonian_path', 'tsp', 'fes', 'dfvs'}
@@ -820,6 +822,90 @@ class SpinGlass:
             b.add_x(used[c], B)
         return n * K + K, {'penalty_A': A, 'max_colors': K}
 
+    def _graph_max_cut(self, b, G, kw):
+        # Energy = -(weight of cut edges); no constraints.
+        nodes = list(G.nodes())
+        idx = {v: i for i, v in enumerate(nodes)}
+        b.new_vars(len(nodes))
+        for u, v, data in G.edges(data=True):
+            w = self._weight(data)
+            b.add_constant(-w / 2)
+            b.add_zz(idx[u], idx[v], w / 2)
+        return len(nodes), {}
+
+    def _graph_max_k_cut(self, b, G, kw):
+        # x[v, c] at v * k + c. Energy = -(weight of edges between different parts).
+        k = _positive_int('k', kw.pop('k', 3))
+        nodes = list(G.nodes())
+        idx = {v: i for i, v in enumerate(nodes)}
+        n = len(nodes)
+        if any(self._weight(d) < 0 for _, _, d in G.edges(data=True)):
+            raise InvalidGraphError("max_k_cut requires non-negative edge weights.")
+        heaviest = max((d for _, d in G.degree(weight='weight')), default=0)
+        A = _positive('penalty_A', kw.pop('penalty_A', heaviest + 1))
+        b.new_vars(n * k)
+        for v in range(n):
+            b.one_hot([v * k + c for c in range(k)], A)
+        for u, v, data in G.edges(data=True):
+            w = self._weight(data)
+            b.add_constant(-w)
+            for c in range(k):
+                b.add_xx(idx[u] * k + c, idx[v] * k + c, w)
+        return n * k, {'penalty_A': A, 'k': k}
+
+    def _graph_dominating_set(self, b, G, kw):
+        # B sum x_v + A sum_v (sum_{u in N[v]} x_u - 1 - slack)^2, A > B.
+        A = _positive('penalty_A', kw.pop('penalty_A', 2.0))
+        B = 1.0
+        nodes = list(G.nodes())
+        idx = {v: i for i, v in enumerate(nodes)}
+        b.new_vars(len(nodes))
+        for i in range(len(nodes)):
+            b.add_x(i, B)
+        closed = [frozenset([idx[v], *(idx[u] for u in G.neighbors(v))]) for v in nodes]
+        for group in _minimal_sets(closed):
+            b.at_least_one(sorted(group), A)
+        return len(nodes), {'penalty_A': A}
+
+    def _graph_linear_arrangement(self, b, G, kw):
+        # Minimum linear arrangement: x[v, p] at v * n + p, a permutation matrix;
+        # objective sum_{uv in E} |p - q| x[u, p] x[v, q].
+        nodes = list(G.nodes())
+        idx = {v: i for i, v in enumerate(nodes)}
+        n = len(nodes)
+        max_degree = max((d for _, d in G.degree()), default=0)
+        A = _positive('penalty_A', kw.pop('penalty_A', max_degree * (n - 1) + 1))
+        b.new_vars(n * n)
+        for v in range(n):
+            b.one_hot([v * n + p for p in range(n)], A)
+        for p in range(n):
+            b.one_hot([v * n + p for v in range(n)], A)
+        for u, v in G.edges():
+            for p in range(n):
+                for q in range(n):
+                    if p != q:
+                        b.add_xx(idx[u] * n + p, idx[v] * n + q, abs(p - q))
+        return n * n, {'penalty_A': A}
+
+    def _graph_burning(self, b, G, kw):
+        # Can the graph be burned in k rounds? x[v, i] at v * k + i: the fire
+        # lit in round i starts at v. Round i reaches distance k - 1 - i, so
+        # each vertex needs a source within reach (ground energy 0 iff yes).
+        nodes = list(G.nodes())
+        idx = {v: i for i, v in enumerate(nodes)}
+        n = len(nodes)
+        k = _positive_int('k', kw.pop('k', 2))
+        A = _positive('penalty_A', kw.pop('penalty_A', 1.0))
+        dist = dict(nx.all_pairs_shortest_path_length(G))
+        b.new_vars(n * k)
+        for i in range(k):
+            b.one_hot([v * k + i for v in range(n)], A)
+        for v in nodes:
+            reach = [idx[u] * k + i for i in range(k) for u in nodes
+                     if dist[u].get(v, n) <= k - 1 - i]
+            b.at_least_one(reach, A, max_total=k)
+        return n * k, {'penalty_A': A, 'k': k}
+
     # ------------------------------------------------------------------
     # Set / number problems
     # ------------------------------------------------------------------
@@ -973,6 +1059,62 @@ class SpinGlass:
         return n, {'penalty_A': A}
 
 
+    def _set_subset_sum(self, b, S, kw):
+        # (sum v_i x_i - target)^2: ground energy 0 iff some subset hits the target.
+        if not isinstance(S, dict) or 'values' not in S or 'target' not in S:
+            raise InvalidSetError("Subset sum requires dict with 'values' and 'target'.")
+        values = list(S['values'])
+        if not values:
+            raise InvalidSetError("Subset sum requires at least one value.")
+        b.new_vars(len(values))
+        b.add_square((-float(S['target']), {i: float(v) for i, v in enumerate(values)}))
+        return len(values), {}
+
+    def _set_multiway_partition(self, b, S, kw):
+        # x[i, c] at i * k + c.  A (one part per item) + sum_c (load_c - total / k)^2.
+        if isinstance(S, dict):
+            S = S.get('elements', [])
+        values = list(S)
+        if not values or any(v < 0 for v in values):
+            raise InvalidSetError("Multiway partition requires non-negative numbers.")
+        k = _positive_int('k', kw.pop('k', 3))
+        total = float(sum(values))
+        A = _positive('penalty_A', kw.pop('penalty_A', total ** 2 + 1))
+        n = len(values)
+        b.new_vars(n * k)
+        for i in range(n):
+            b.one_hot([i * k + c for c in range(k)], A)
+        for c in range(k):
+            b.add_square((-total / k, {i * k + c: float(values[i]) for i in range(n)}))
+        return n * k, {'penalty_A': A, 'k': k}
+
+    def _set_bin_packing(self, b, S, kw):
+        # x[i, j] at i * m + j (item i in bin j), then y_j = "bin j is used".
+        #   A (one bin per item) + A sum_j (sum_i w_i x[i, j] + slack_j - capacity y_j)^2
+        #   + B sum_j y_j,  A > B.
+        if not isinstance(S, dict):
+            raise InvalidSetError("Bin packing requires dict with 'weights' and 'capacity'.")
+        weights = _nonneg_ints('weights', S.get('weights', []), InvalidSetError)
+        capacity = _nonneg_ints('capacity', [S.get('capacity', 0)], InvalidSetError)[0]
+        if not weights or any(w == 0 or w > capacity for w in weights):
+            raise InvalidSetError("Bin packing needs positive weights no larger than the capacity.")
+        n = len(weights)
+        m = _positive_int('num_bins', S.get('num_bins', n))
+        A = _positive('penalty_A', kw.pop('penalty_A', 2.0))
+        B = 1.0
+        b.new_vars(n * m)
+        used = b.new_vars(m)
+        for i in range(n):
+            b.one_hot([i * m + j for j in range(m)], A)
+        for j in range(m):
+            b.add_x(used[j], B)
+            terms = {i * m + j: float(weights[i]) for i in range(n)}
+            terms[used[j]] = -float(capacity)
+            for s, coeff in b.slack(capacity).items():
+                terms[s] = float(coeff)
+            b.add_square((0.0, terms), A)
+        return n * m + m, {'penalty_A': A, 'num_bins': m}
+
     # ------------------------------------------------------------------
     # Binary integer linear programming
     # ------------------------------------------------------------------
@@ -1108,3 +1250,102 @@ class SpinGlass:
             b.add_square((0.0, dict(terms)), penalty_A)
         self._finalize(b, 'job_sequencing', n * m, penalty_A=penalty_A, num_machines=m)
 
+    def fromQAP(self, flow, distance, penalty_A=None):
+        """Quadratic assignment: place facility ``i`` at location ``p``
+        (``x[i, p]`` at qubit ``i * n + p``) minimising
+        ``sum_{i != j} flow[i][j] * distance[loc(i)][loc(j)]``."""
+        self._reset()
+        flow = np.asarray(flow, dtype=float)
+        distance = np.asarray(distance, dtype=float)
+        n = len(flow)
+        if n == 0 or flow.shape != (n, n) or distance.shape != (n, n):
+            raise InvalidParameterError("flow and distance must be square matrices of equal size.")
+        if (flow < 0).any() or (distance < 0).any():
+            raise InvalidParameterError("flow and distance must be non-negative.")
+        if penalty_A is None:
+            penalty_A = float(flow.sum() * distance.max() + 1)
+        _positive('penalty_A', penalty_A)
+        b = _IsingBuilder()
+        b.new_vars(n * n)
+        for i in range(n):
+            b.one_hot([i * n + p for p in range(n)], penalty_A)
+        for p in range(n):
+            b.one_hot([i * n + p for i in range(n)], penalty_A)
+        for i in range(n):
+            for j in range(n):
+                if i == j or flow[i, j] == 0:
+                    continue
+                for p in range(n):
+                    for q in range(n):
+                        if p != q and distance[p, q]:
+                            b.add_xx(i * n + p, j * n + q, flow[i, j] * distance[p, q])
+        self._finalize(b, 'qap', n * n, penalty_A=penalty_A)
+
+    def fromFactoring(self, N, p_bits, q_bits, penalty_A=None):
+        """Find ``p * q = N`` with ``p < 2**p_bits`` and ``q < 2**q_bits``.
+
+        Qubits: bits of ``p`` (least significant first), bits of ``q``, then one
+        ancilla ``w[i, j] = p_i q_j`` per bit pair. Energy is
+        ``(N - sum 2^(i+j) w[i, j])^2`` plus a Rosenberg penalty tying each
+        ancilla to its product; ground energy 0 iff such a factorisation exists.
+        """
+        self._reset()
+        N = _positive_int('N', N)
+        p_bits = _positive_int('p_bits', p_bits)
+        q_bits = _positive_int('q_bits', q_bits)
+        largest = max(N, (2 ** p_bits - 1) * (2 ** q_bits - 1))
+        if penalty_A is None:
+            penalty_A = float(largest) ** 2 + 1
+        _positive('penalty_A', penalty_A)
+        b = _IsingBuilder()
+        p = b.new_vars(p_bits)
+        q = b.new_vars(q_bits)
+        terms = {}
+        for i in range(p_bits):
+            for j in range(q_bits):
+                w = b.new_vars(1)[0]
+                terms[w] = float(2 ** (i + j))
+                pi, qj, wv = (0.0, {p[i]: 1.0}), (0.0, {q[j]: 1.0}), (0.0, {w: 1.0})
+                b.add_product(pi, qj, penalty_A)
+                b.add_product(pi, wv, -2 * penalty_A)
+                b.add_product(qj, wv, -2 * penalty_A)
+                b.add_x(w, 3 * penalty_A)
+        b.add_square((-float(N), terms))
+        self._finalize(b, 'factoring', p_bits + q_bits, penalty_A=penalty_A,
+                       p_bits=p_bits, q_bits=q_bits)
+
+    def fromIsing(self, h, J, offset=0.0):
+        """Use an explicit Ising model ``offset + sum h_i Z_i + sum J_ij Z_i Z_j``.
+
+        ``h`` is a sequence (its length sets the qubit count); ``J`` is a dict
+        ``{(i, j): value}`` or a square matrix whose (i, j) and (j, i) entries
+        are summed.
+        """
+        self._reset()
+        h = [float(v) for v in h]
+        n = len(h)
+        if n == 0:
+            raise InvalidParameterError("h must be non-empty.")
+        if not isinstance(J, dict):
+            matrix = np.asarray(J, dtype=float)
+            if matrix.shape != (n, n):
+                raise InvalidParameterError(f"J must be a dict or an {n} x {n} matrix.")
+            J = {(i, j): matrix[i, j] for i in range(n) for j in range(n) if matrix[i, j]}
+        b = _IsingBuilder()
+        b.new_vars(n)
+        b.add_constant(float(offset))
+        for i, value in enumerate(h):
+            b.add_z(i, value)
+        for (i, j), value in J.items():
+            if not (0 <= i < n and 0 <= j < n):
+                raise InvalidParameterError(f"J index {(i, j)} out of range.")
+            b.add_zz(i, j, float(value))
+        self._finalize(b, 'ising', n)
+
+    def fromSK(self, n, seed=None):
+        """Random Sherrington-Kirkpatrick instance: J_ij ~ N(0, 1/n), no field."""
+        n = _positive_int('n', n)
+        rng = np.random.default_rng(seed)
+        J = {(i, j): rng.normal(scale=1 / np.sqrt(n)) for i, j in combinations(range(n), 2)}
+        self.fromIsing([0.0] * n, J)
+        self.problem_info['problem'] = 'sk'

@@ -286,6 +286,219 @@ def test_unknown_encoding():
 
 # ------------------------------------------------------------- beyond Lucas
 
+@pytest.mark.parametrize('G', [nx.petersen_graph(), tri_tail(),
+                               weighted(nx.complete_graph(4), [3, 1, 1, 1, 1, 3])])
+def test_max_cut(G):
+    nodes = list(G.nodes())
+    sg = SpinGlass()
+    sg.fromGraph(G, 'max_cut')
+
+    def cost(b):
+        side = dict(zip(nodes, b))
+        return -sum(d.get('weight', 1) for u, v, d in G.edges(data=True) if side[u] != side[v])
+
+    best, _ = brute(len(nodes), cost)
+    assert_matches(sg, len(nodes), cost)
+    assert ground(sg)[0] == pytest.approx(best)
+
+
+@pytest.mark.parametrize('G,k', [(nx.complete_graph(4), 3), (nx.cycle_graph(5), 3), (tri_tail(), 2)])
+def test_max_k_cut(G, k):
+    n = G.number_of_nodes()
+    sg = SpinGlass()
+    sg.fromGraph(G, 'max_k_cut', k=k)
+
+    def cost(b):
+        parts = one_hot_rows(b, n, k)
+        if parts is None:
+            return None
+        return -sum(1 for u, v in G.edges() if parts[u] != parts[v])
+
+    best, _ = brute(n * k, cost)
+    assert_matches(sg, n * k, cost)
+    assert ground(sg)[0] == pytest.approx(best)
+
+
+@pytest.mark.parametrize('G', [nx.path_graph(5), nx.cycle_graph(6), nx.star_graph(4), tri_tail()])
+def test_dominating_set(G):
+    nodes = list(G.nodes())
+    sg = SpinGlass()
+    sg.fromGraph(G, 'dominating_set')
+
+    def cost(b):
+        chosen = {v for v, x in zip(nodes, b) if x}
+        return sum(b) if nx.is_dominating_set(G, chosen) else None
+
+    assert_matches(sg, len(nodes), cost)
+
+
+@pytest.mark.parametrize('G', [nx.path_graph(4), nx.cycle_graph(4), nx.star_graph(3)])
+def test_linear_arrangement(G):
+    n = G.number_of_nodes()
+    sg = SpinGlass()
+    sg.fromGraph(G, 'linear_arrangement')
+
+    def cost(b):
+        position = one_hot_rows(b, n, n)
+        if position is None or len(set(position)) != n:
+            return None
+        return sum(abs(position[u] - position[v]) for u, v in G.edges())
+
+    assert_matches(sg, n * n, cost)
+    best = min(sum(abs(p[u] - p[v]) for u, v in G.edges()) for p in permutations(range(n)))
+    assert ground(sg)[0] == pytest.approx(best)
+
+
+@pytest.mark.parametrize('G,k,burnable', [
+    (nx.path_graph(4), 2, True), (nx.path_graph(4), 1, False),
+    (nx.path_graph(5), 2, False),
+    (nx.star_graph(4), 2, True), (nx.cycle_graph(5), 2, False),
+])
+def test_graph_burning(G, k, burnable):
+    n = G.number_of_nodes()
+    dist = dict(nx.all_pairs_shortest_path_length(G))
+    sg = SpinGlass()
+    sg.fromGraph(G, 'burning', k=k)
+    energy, found = ground(sg)
+    assert (energy == pytest.approx(0)) == burnable
+
+    def cost(b):
+        sources = []
+        for i in range(k):
+            lit = [v for v in range(n) if b[v * k + i]]
+            if len(lit) != 1:
+                return None
+            sources.append(lit[0])
+        ok = all(any(dist[s][v] <= k - 1 - i for i, s in enumerate(sources)) for v in range(n))
+        return 0 if ok else None
+
+    if burnable:
+        assert found == brute(n * k, cost)[1]
+
+
+def test_weighted_max_sat():
+    inst = {'num_variables': 2,
+            'clauses': [[(0, False)], [(0, True)], [(0, False), (1, False)], [(1, True)]],
+            'weights': [1, 3, 2, 1]}
+    sg = SpinGlass()
+    sg.fromSet(inst, 'sat')
+
+    def cost(b):
+        return sum(w for clause, w in zip(inst['clauses'], inst['weights'])
+                   if not any((b[v] == 1) != neg for v, neg in clause))
+
+    best, _ = brute(2, cost)
+    assert_matches(sg, 2, cost)
+    assert ground(sg)[0] == pytest.approx(best)
+
+
+def test_subset_sum():
+    sg = SpinGlass()
+    sg.fromSet({'values': [3, 34, 4, 12, 5, 2], 'target': 9}, 'subset_sum')
+    assert ground(sg) == (pytest.approx(0), {(0, 0, 1, 0, 1, 0), (1, 0, 1, 0, 0, 1)})
+    sg.fromSet({'values': [3, 34, 4], 'target': 30}, 'subset_sum')
+    assert ground(sg)[0] > 0
+
+
+@pytest.mark.parametrize('values,k', [([4, 3, 2, 2, 1], 3), ([5, 5, 4, 3, 3], 2), ([1, 1, 1, 7], 3)])
+def test_multiway_partition(values, k):
+    n = len(values)
+    sg = SpinGlass()
+    sg.fromSet(values, 'multiway_partition', k=k)
+    target = sum(values) / k
+
+    def cost(b):
+        parts = one_hot_rows(b, n, k)
+        if parts is None:
+            return None
+        return sum((sum(v for v, p in zip(values, parts) if p == c) - target) ** 2 for c in range(k))
+
+    best, _ = brute(n * k, cost)
+    assert_matches(sg, n * k, cost)
+    assert ground(sg)[0] == pytest.approx(best)
+
+
+@pytest.mark.parametrize('weights,capacity,bins,expected', [
+    ([2, 2, 3], 5, 2, 2), ([2, 2, 1], 5, 2, 1), ([3, 3, 3], 4, 3, 3),
+])
+def test_bin_packing(weights, capacity, bins, expected):
+    n = len(weights)
+    sg = SpinGlass()
+    sg.fromSet({'weights': weights, 'capacity': capacity, 'num_bins': bins}, 'bin_packing')
+
+    def cost(b):
+        where = one_hot_rows(b[:n * bins], n, bins)
+        used = b[n * bins:]
+        if where is None:
+            return None
+        loads = [sum(w for w, j in zip(weights, where) if j == k) for k in range(bins)]
+        if any(load > capacity for load in loads):
+            return None
+        if any(bool(load) != bool(u) for load, u in zip(loads, used)):
+            return None
+        return sum(used)
+
+    assert_matches(sg, n * bins + bins, cost)
+    assert ground(sg)[0] == pytest.approx(expected)
+
+
+def test_quadratic_assignment():
+    flow = [[0, 5, 2], [5, 0, 3], [2, 3, 0]]
+    distance = [[0, 8, 15], [8, 0, 13], [15, 13, 0]]
+    sg = SpinGlass()
+    sg.fromQAP(flow, distance)
+
+    def cost(b):
+        loc = one_hot_rows(b, 3, 3)
+        if loc is None or len(set(loc)) != 3:
+            return None
+        return sum(flow[i][j] * distance[loc[i]][loc[j]] for i in range(3) for j in range(3))
+
+    best, _ = brute(9, cost)
+    assert_matches(sg, 9, cost)
+    assert ground(sg)[0] == pytest.approx(best)
+
+
+@pytest.mark.parametrize('N,p_bits,q_bits,factors', [
+    (15, 2, 3, {(3, 5)}), (21, 2, 3, {(3, 7)}), (9, 2, 2, {(3, 3)}), (6, 2, 2, {(2, 3), (3, 2)}),
+])
+def test_factoring(N, p_bits, q_bits, factors):
+    sg = SpinGlass()
+    sg.fromFactoring(N, p_bits, q_bits)
+    energy, found = ground(sg)
+    assert energy == pytest.approx(0)
+    decoded = {(sum(b << i for i, b in enumerate(s[:p_bits])),
+                sum(b << i for i, b in enumerate(s[p_bits:]))) for s in found}
+    assert decoded == factors
+
+
+def test_factoring_prime_has_positive_energy():
+    sg = SpinGlass()
+    sg.fromFactoring(13, 2, 3)
+    assert ground(sg)[0] > 0
+
+
+def test_from_ising_and_sk():
+    sg = SpinGlass()
+    sg.fromIsing([1.0, 0.0, -0.5], {(0, 1): 2.0, (2, 1): -1.0}, offset=0.25)
+    for bits in product((0, 1), repeat=3):
+        z = [1 - 2 * x for x in bits]
+        expected = 0.25 + z[0] - 0.5 * z[2] + 2 * z[0] * z[1] - z[1] * z[2]
+        assert sg.energy(bits) == pytest.approx(expected)
+    matrix = np.zeros((3, 3))
+    matrix[0, 1] = 2.0
+    matrix[2, 1] = -1.0
+    other = SpinGlass()
+    other.fromIsing([1.0, 0.0, -0.5], matrix, offset=0.25)
+    assert np.allclose(other.energies(), sg.energies())
+
+    a, b = SpinGlass(), SpinGlass()
+    a.fromSK(6, seed=7)
+    b.fromSK(6, seed=7)
+    assert np.allclose(a.energies(), b.energies())
+    assert np.allclose(a.energies(), a.energies()[::-1])  # global spin-flip symmetry
+
+
 # ------------------------------------- problems with no published QUBO found
 
 def forces_everything(G, blue, steps):
