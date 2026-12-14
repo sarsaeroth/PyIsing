@@ -45,7 +45,7 @@ class InvalidParameterError(Exception):
 GRAPH_PROBLEMS = (
     'clique', 'coloring', 'covering', 'fes', 'hamiltonian', 'partition', 'tsp',
     'clique_cover', 'minimal_maximal_matching', 'mst', 'steiner_tree', 'dfvs', 'ufvs',
-    'isomorphism',
+    'isomorphism', 'independent_set', 'hamiltonian_path', 'chromatic_number',
 )
 SET_PROBLEMS = (
     'partition', 'exact_cover', 'set_packing', 'set_cover', 'sat', 'knapsack',
@@ -393,6 +393,12 @@ class SpinGlass:
                         b.add_xx(u * n + p, v * n + p_next, A)
         return nodes, n
 
+    def _graph_hamiltonian_path(self, b, G, kw):
+        # As the cycle, without the edge from the last position back to the first.
+        A = _positive('penalty_A', kw.pop('penalty_A', 1.0))
+        nodes, n = self._tour_constraints(b, G, A, cyclic=False)
+        return n * n, {'penalty_A': A}
+
     def _graph_hamiltonian(self, b, G, kw):
         # x[v, p] at qubit v * n + p: vertex v is visited at position p.
         A = _positive('penalty_A', kw.pop('penalty_A', 1.0))
@@ -543,6 +549,103 @@ class SpinGlass:
                     b.add_xx(height[idx[u]][i], height[idx[v]][j], A)
         return n, {'penalty_A': A, 'encoding': 'polynomial'}
 
+    def _fes_heights(self, b, G, kw):
+        # Directed feedback edge set in polynomial size (after Lucas 8.5):
+        # y_e = edge removed, h[v, i] = vertex v has height i,
+        # z[e, i] = edge e = (u -> v) is kept and u has height i.
+        #   A sum_v (1 - sum_i h[v, i])^2 + A sum_e (1 - y_e - sum_i z[e, i])^2
+        #   + A sum_{e, i} z[e, i] (1 - h[u, i]) + A sum_{e, i} sum_{j <= i} z[e, i] h[v, j]
+        #   + B sum_e y_e,  A > B.
+        if not G.is_directed():
+            raise InvalidParameterError(
+                "The polynomial FES encoding is for directed graphs; an undirected "
+                "feedback edge set is just the complement of a spanning forest.")
+        A = _positive('penalty_A', kw.pop('penalty_A', 2.0))
+        B = 1.0
+        nodes = list(G.nodes())
+        idx = {v: i for i, v in enumerate(nodes)}
+        edges = list(G.edges())
+        if not edges:
+            raise InvalidGraphError("Graph has no edges.")
+        n = len(nodes)
+        levels = _positive_int('num_heights', kw.pop('num_heights', n))
+        b.new_vars(len(edges))
+        height = [b.new_vars(levels) for _ in range(n)]
+        for v in range(n):
+            b.one_hot(height[v], A)
+        for e, (u, v) in enumerate(edges):
+            z = b.new_vars(levels)
+            b.add_x(e, B)
+            b.add_square((1.0, {e: -1.0, **{q: -1.0 for q in z}}), A)
+            for i in range(levels):
+                b.add_product((0.0, {z[i]: 1.0}), (1.0, {height[idx[u]][i]: -1.0}), A)
+                for j in range(i + 1):
+                    b.add_xx(z[i], height[idx[v]][j], A)
+        return len(edges), {'penalty_A': A, 'encoding': 'polynomial'}
+
+    def _depth_structure(self, b, G, A, levels, required, single_root):
+        """Rooted forest via depths. x[v][d] = v is in the forest at depth d;
+        z[(u, v, d)] = v sits at depth d with parent u. All penalties are
+        non-negative and vanish exactly on rooted forests (one tree if
+        ``single_root``) that contain every vertex in ``required``."""
+        nodes = list(G.nodes())
+        x = {v: b.new_vars(levels + 1) for v in nodes}
+        z = {}
+        for u, v in G.edges():
+            for d in range(1, levels + 1):
+                z[(u, v, d)] = b.new_vars(1)[0]
+                z[(v, u, d)] = b.new_vars(1)[0]
+        for v in nodes:
+            if v in required:
+                b.one_hot(x[v], A)
+            else:
+                b.at_most_one(x[v], A)
+        if single_root:
+            b.one_hot([x[v][0] for v in nodes], A)
+        for v in nodes:
+            for d in range(1, levels + 1):
+                terms = {x[v][d]: 1.0}
+                for u in G.neighbors(v):
+                    terms[z[(u, v, d)]] = -1.0
+                b.add_square((0.0, terms), A)
+        for (u, v, d), var in z.items():
+            b.add_product((0.0, {var: 1.0}), (1.0, {x[u][d - 1]: -1.0}), A)
+        return x, z
+
+    def _max_depth(self, G, kw):
+        return _positive_int('max_depth', kw.pop('max_depth', max(G.number_of_nodes() - 1, 1)))
+
+    def _tree_polynomial(self, b, G, kw, required, problem_info):
+        """Minimum weight tree containing ``required`` (Lucas 8.1 / 8.2 style)."""
+        edges, index = self._edge_index(G)
+        if not edges:
+            raise InvalidGraphError("Graph has no edges.")
+        if any(self._weight(d) <= 0 for _, _, d in edges):
+            raise InvalidGraphError("The polynomial tree encoding requires positive edge weights.")
+        B = 1.0
+        total = sum(self._weight(d) for _, _, d in edges)
+        A = _positive('penalty_A', kw.pop('penalty_A', B * total + 1))
+        max_degree = kw.pop('max_degree', None)
+        levels = self._max_depth(G, kw)
+        _, z = self._depth_structure(b, G, A, levels, set(required), single_root=True)
+        edge_qubits = defaultdict(list)
+        at_vertex = defaultdict(list)
+        for (u, v, _), var in z.items():
+            b.add_x(var, B * self._weight(G[u][v]))
+            edge_qubits[index[(u, v)]].append(var)
+            at_vertex[u].append(var)
+            at_vertex[v].append(var)
+        num_variables = b.num_vars
+        if max_degree is not None:
+            max_degree = _positive_int('max_degree', max_degree)
+            for v in G.nodes():
+                terms = {var: 1.0 for var in at_vertex[v]}
+                for s, coeff in b.slack(max_degree).items():
+                    terms[s] = float(coeff)
+                b.add_square((-float(max_degree), terms), A)
+        return num_variables, {'penalty_A': A, 'encoding': 'polynomial',
+                               'edge_qubits': dict(edge_qubits), **problem_info}
+
     def _graph_ufvs(self, b, G, kw):
         if self._encoding(kw) == 'enumerate':
             return self._feedback_vertex_set(b, G, kw)
@@ -679,6 +782,43 @@ class SpinGlass:
 
 
     # -- additional graph problems ------------------------------------------
+
+    def _graph_independent_set(self, b, G, kw):
+        # Maximum independent set: -B sum x_v + A sum_{uv in E} x_u x_v, A > B.
+        A = _positive('penalty_A', kw.pop('penalty_A', 2.0))
+        B = 1.0
+        nodes = list(G.nodes())
+        idx = {v: i for i, v in enumerate(nodes)}
+        b.new_vars(len(nodes))
+        for i in range(len(nodes)):
+            b.add_x(i, -B)
+        for u, v in G.edges():
+            b.add_xx(idx[u], idx[v], A)
+        return len(nodes), {'penalty_A': A}
+
+    def _graph_chromatic_number(self, b, G, kw):
+        # x[v, c] at v * K + c, then u_c = "colour c is used".
+        #   A (one colour per vertex) + A (adjacent vertices differ)
+        #   + A sum x[v, c] (1 - u_c) + B sum_c u_c,  A > B.
+        nodes = list(G.nodes())
+        idx = {v: i for i, v in enumerate(nodes)}
+        n = len(nodes)
+        max_degree = max((d for _, d in G.degree()), default=0)
+        K = _positive_int('max_colors', kw.pop('max_colors', max_degree + 1))
+        A = _positive('penalty_A', kw.pop('penalty_A', 2.0))
+        B = 1.0
+        b.new_vars(n * K)
+        used = b.new_vars(K)
+        for v in range(n):
+            b.one_hot([v * K + c for c in range(K)], A)
+            for c in range(K):
+                b.add_product((0.0, {v * K + c: 1.0}), (1.0, {used[c]: -1.0}), A)
+        for u, v in G.edges():
+            for c in range(K):
+                b.add_xx(idx[u] * K + c, idx[v] * K + c, A)
+        for c in range(K):
+            b.add_x(used[c], B)
+        return n * K + K, {'penalty_A': A, 'max_colors': K}
 
     # ------------------------------------------------------------------
     # Set / number problems
@@ -934,4 +1074,37 @@ class SpinGlass:
                     if t1 < t2 + jobs[k] and t2 < t1 + jobs[j]:
                         b.add_xx(j * T + t1, k * T + t2, penalty_A)
         self._finalize(b, 'schedule', n * T, penalty_A=penalty_A, horizon=T)
+
+    def fromJobs(self, lengths, num_machines, penalty_A=None):
+        """Lucas 6.3: assign jobs to machines minimising the longest machine.
+
+        ``x[i, a]`` at qubit ``i * num_machines + a`` means job ``i`` runs on
+        machine ``a``. Machine 0 is forced to be the longest, so the energy is
+        the makespan:  B sum_i L_i x[i, 0] + A (one machine per job)
+        + A sum_{a > 0} (load_0 - load_a - slack_a)^2,  A > B sum(L).
+        """
+        self._reset()
+        lengths = _nonneg_ints('lengths', lengths, InvalidParameterError)
+        m = _positive_int('num_machines', num_machines)
+        n = len(lengths)
+        if n == 0 or any(length == 0 for length in lengths):
+            raise InvalidParameterError("lengths must be a non-empty list of positive integers.")
+        total = sum(lengths)
+        if penalty_A is None:
+            penalty_A = total + 1
+        _positive('penalty_A', penalty_A)
+        b = _IsingBuilder()
+        b.new_vars(n * m)
+        for i in range(n):
+            b.one_hot([i * m + a for a in range(m)], penalty_A)
+            b.add_x(i * m, lengths[i])
+        for a in range(1, m):
+            terms = defaultdict(float)
+            for i in range(n):
+                terms[i * m] += lengths[i]
+                terms[i * m + a] -= lengths[i]
+            for s, coeff in b.slack(total).items():
+                terms[s] = -float(coeff)
+            b.add_square((0.0, dict(terms)), penalty_A)
+        self._finalize(b, 'job_sequencing', n * m, penalty_A=penalty_A, num_machines=m)
 
