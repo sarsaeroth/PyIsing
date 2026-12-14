@@ -16,3 +16,7 @@ dist/
 .venv/
 venv/
 .ipynb_checkpoints/
+
+# Other agents' configuration (written by bd init)
+.codex/
+.cursor/
