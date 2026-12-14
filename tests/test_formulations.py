@@ -566,5 +566,57 @@ def test_bilp_validation():
 
 # ----------------------------------------------------------------- schedule
 
+@pytest.mark.parametrize('jobs,deadlines,weights', [
+    ([1, 2], [1, 3], [1, 1]),
+    ([2, 1, 1], [4, 1, 2], [1, 3, 2]),
+    ([2, 2], [2, 2], [1, 5]),
+])
+def test_schedule(jobs, deadlines, weights):
+    n, T = len(jobs), sum(jobs)
+    sg = SpinGlass()
+    sg.fromSchedule(jobs, deadlines, weights)
+    assert sg.num_qubits == n * T
+
+    def cost(b):
+        starts = one_hot_rows(b, n, T)
+        if starts is None or any(starts[j] + jobs[j] > T for j in range(n)):
+            return None
+        for j, k in combinations(range(n), 2):
+            if starts[j] < starts[k] + jobs[k] and starts[k] < starts[j] + jobs[j]:
+                return None
+        return sum(weights[j] * max(0, starts[j] + jobs[j] - deadlines[j]) for j in range(n))
+
+    best, expected = brute(n * T, cost)
+    energy, found = ground(sg)
+    assert found == expected
+    assert energy == pytest.approx(best)
+
+
 # --------------------------------------------------------------- validation
 
+def test_rejects_bad_input():
+    sg = SpinGlass()
+    with pytest.raises(InvalidGraphError):
+        sg.fromGraph("not a graph", 'clique')
+    with pytest.raises(InvalidGraphError):
+        sg.fromGraph(nx.DiGraph([(0, 1)]), 'clique')
+    with pytest.raises(InvalidGraphError):
+        sg.fromGraph(nx.Graph([(0, 1)]), 'dfvs')
+    with pytest.raises(InvalidGraphError):
+        sg.fromGraph(nx.Graph(), 'covering')
+    with pytest.raises(InvalidGraphError):
+        sg.fromGraph((nx.path_graph(2), nx.path_graph(3)), 'isomorphism')
+    with pytest.raises(InvalidProblemError):
+        sg.fromSet([1, 2], 'nope')
+    with pytest.raises(InvalidParameterError):
+        sg.fromGraph(nx.path_graph(3), 'coloring', k=0)
+    with pytest.raises(InvalidParameterError):
+        sg.fromGraph(nx.path_graph(3), 'coloring', colours=3)
+    with pytest.raises(InvalidParameterError):
+        sg.fromGraph(nx.complete_graph(6), 'ufvs', max_constraints=5)
+    with pytest.raises(InvalidSetError):
+        sg.fromSet({'num_variables': 2, 'clauses': [[(0, False), (5, True)]]}, 'sat')
+    with pytest.raises(InvalidSetError):
+        sg.fromSet({'weights': [1, 2], 'values': [1], 'capacity': 3}, 'knapsack')
+    with pytest.raises(InvalidParameterError):
+        sg.fromSchedule([1, 2], [1], [1, 1])

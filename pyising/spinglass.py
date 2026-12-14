@@ -893,3 +893,45 @@ class SpinGlass:
     # Job sequencing
     # ------------------------------------------------------------------
 
+    def fromSchedule(self, jobs, deadlines, weights, penalty_A=None):
+        """Single-machine scheduling minimising total weighted tardiness.
+
+        ``jobs`` are integer processing times. ``x[j, t]`` at qubit
+        ``j * T + t`` (``T = sum(jobs)``) means job ``j`` starts at time ``t``.
+        """
+        self._reset()
+        jobs = _nonneg_ints('jobs', jobs, InvalidParameterError)
+        deadlines = list(deadlines)
+        weights = list(weights)
+        n = len(jobs)
+        if n == 0 or any(p == 0 for p in jobs):
+            raise InvalidParameterError("jobs must be a non-empty list of positive integers.")
+        if len(deadlines) != n or len(weights) != n:
+            raise InvalidParameterError("jobs, deadlines and weights must have equal length.")
+        if any(w < 0 for w in weights):
+            raise InvalidParameterError("weights must be non-negative.")
+        T = sum(jobs)
+
+        def tardiness(j, t):
+            return max(0, t + jobs[j] - deadlines[j])
+
+        if penalty_A is None:
+            penalty_A = sum(weights[j] * tardiness(j, T - jobs[j]) for j in range(n)) + 1
+        _positive('penalty_A', penalty_A)
+
+        b = _IsingBuilder()
+        b.new_vars(n * T)
+        starts = [range(T - jobs[j] + 1) for j in range(n)]
+        for j in range(n):
+            b.one_hot([j * T + t for t in starts[j]], penalty_A)
+            for t in range(T - jobs[j] + 1, T):
+                b.add_x(j * T + t, penalty_A)
+            for t in starts[j]:
+                b.add_x(j * T + t, weights[j] * tardiness(j, t))
+        for j, k in combinations(range(n), 2):
+            for t1 in starts[j]:
+                for t2 in starts[k]:
+                    if t1 < t2 + jobs[k] and t2 < t1 + jobs[j]:
+                        b.add_xx(j * T + t1, k * T + t2, penalty_A)
+        self._finalize(b, 'schedule', n * T, penalty_A=penalty_A, horizon=T)
+
