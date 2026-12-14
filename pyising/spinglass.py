@@ -837,6 +837,58 @@ class SpinGlass:
     # Binary integer linear programming
     # ------------------------------------------------------------------
 
+    def fromBILP(self, c, A_eq=None, b_eq=None, A_ineq=None, b_ineq=None,
+                 penalty_A=None, maximize=False):
+        """Minimise (or maximise) ``c . x`` over binary ``x``.
+
+        Subject to ``A_eq x = b_eq`` and ``A_ineq x <= b_ineq``. Constraint
+        coefficients must be integers (needed for exact slack variables and for
+        the default penalty to dominate the objective).
+        """
+        self._reset()
+        c = np.asarray(c, dtype=float).ravel()
+        n = len(c)
+        if n == 0:
+            raise InvalidParameterError("c must be non-empty.")
+        if penalty_A is None:
+            penalty_A = float(np.abs(c).sum() + 1)
+        _positive('penalty_A', penalty_A)
+
+        def constraint(matrix, rhs, name):
+            if (matrix is None) != (rhs is None):
+                raise InvalidParameterError(f"A_{name} and b_{name} must be given together.")
+            if matrix is None:
+                return np.zeros((0, n), dtype=int), np.zeros(0, dtype=int)
+            matrix = np.atleast_2d(np.asarray(matrix, dtype=float))
+            rhs = np.asarray(rhs, dtype=float).ravel()
+            if matrix.shape != (len(rhs), n):
+                raise InvalidParameterError(
+                    f"A_{name} must have shape ({len(rhs)}, {n}), got {matrix.shape}.")
+            if not (np.all(matrix == np.round(matrix)) and np.all(rhs == np.round(rhs))):
+                raise InvalidParameterError(f"A_{name} and b_{name} must be integer valued.")
+            return matrix.astype(int), rhs.astype(int)
+
+        A_eq, b_eq = constraint(A_eq, b_eq, 'eq')
+        A_ineq, b_ineq = constraint(A_ineq, b_ineq, 'ineq')
+
+        b = _IsingBuilder()
+        b.new_vars(n)
+        sign = -1.0 if maximize else 1.0
+        for i in range(n):
+            b.add_x(i, sign * c[i])
+        for row, rhs in zip(A_eq, b_eq):
+            terms = {i: float(a) for i, a in enumerate(row) if a}
+            b.add_square((-float(rhs), terms), penalty_A)
+        for row, rhs in zip(A_ineq, b_ineq):
+            lowest = int(row[row < 0].sum())
+            if rhs < lowest:
+                raise InvalidParameterError("An inequality constraint cannot be satisfied.")
+            terms = {i: float(a) for i, a in enumerate(row) if a}
+            for s, coeff in b.slack(rhs - lowest).items():
+                terms[s] = float(coeff)
+            b.add_square((-float(rhs), terms), penalty_A)
+        self._finalize(b, 'bilp', n, penalty_A=penalty_A, maximize=bool(maximize))
+
     # ------------------------------------------------------------------
     # Job sequencing
     # ------------------------------------------------------------------

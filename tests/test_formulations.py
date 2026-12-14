@@ -528,6 +528,42 @@ def test_non_sortable_node_labels():
 
 # --------------------------------------------------------------------- BILP
 
+def test_bilp_equalities():
+    c = [3, 2, 5, 4]
+    sg = SpinGlass()
+    sg.fromBILP(c, A_eq=[[1, 1, 0, 0], [0, 0, 1, 1]], b_eq=[1, 1])
+    assert ground(sg) == (pytest.approx(6), {(0, 1, 0, 1)})
+    sg.fromBILP(c, A_eq=[[1, 1, 0, 0], [0, 0, 1, 1]], b_eq=[1, 1], maximize=True)
+    assert ground(sg) == (pytest.approx(-8), {(1, 0, 1, 0)})
+
+
+@pytest.mark.parametrize('c,A,rhs', [
+    ([-3, -2, -4], [[2, 2, 3]], [4]),
+    ([-1, -1, -1], [[1, 1, 1]], [0]),
+    ([2, -3, 1], [[1, -2, 1], [-1, -1, 0]], [-1, -1]),
+    ([-5, -4, -3], [[2, 3, 1], [4, 1, 2]], [5, 6]),
+])
+def test_bilp_inequalities(c, A, rhs):
+    sg = SpinGlass()
+    sg.fromBILP(c, A_ineq=A, b_ineq=rhs)
+
+    def cost(b):
+        if any(sum(a * x for a, x in zip(row, b)) > r for row, r in zip(A, rhs)):
+            return None
+        return sum(ci * x for ci, x in zip(c, b))
+
+    assert_matches(sg, len(c), cost)
+
+
+def test_bilp_validation():
+    with pytest.raises(InvalidParameterError):
+        SpinGlass().fromBILP([1, 2], A_eq=[[1, 1, 1]], b_eq=[1])
+    with pytest.raises(InvalidParameterError):
+        SpinGlass().fromBILP([1, 2], A_eq=[[0.5, 1]], b_eq=[1])
+    with pytest.raises(InvalidParameterError):
+        SpinGlass().fromBILP([1, 2], A_ineq=[[1, 1]], b_ineq=[-1])
+
+
 # ----------------------------------------------------------------- schedule
 
 # --------------------------------------------------------------- validation
