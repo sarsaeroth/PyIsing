@@ -43,7 +43,8 @@ class InvalidParameterError(Exception):
 
 
 GRAPH_PROBLEMS = (
-    'coloring', 'covering', 'hamiltonian', 'tsp', 'clique_cover', 'isomorphism',
+    'clique', 'coloring', 'covering', 'hamiltonian', 'tsp', 'clique_cover',
+    'isomorphism',
 )
 SET_PROBLEMS = (
     'partition', 'exact_cover', 'set_packing', 'sat',
@@ -317,6 +318,19 @@ class SpinGlass:
     @staticmethod
     def _weight(data):
         return data.get('weight', 1)
+
+    def _graph_clique(self, b, G, kw):
+        # Maximum clique: -B sum x_v + A sum_{non-edges} x_u x_v, A > B.
+        A = _positive('penalty_A', kw.pop('penalty_A', 2.0))
+        B = 1.0
+        nodes = list(G.nodes())
+        b.new_vars(len(nodes))
+        for i in range(len(nodes)):
+            b.add_x(i, -B)
+        for i, j in combinations(range(len(nodes)), 2):
+            if not G.has_edge(nodes[i], nodes[j]):
+                b.add_xx(i, j, A)
+        return len(nodes), {'penalty_A': A}
 
     def _graph_coloring(self, b, G, kw):
         k = _positive_int('k', kw.pop('k', 3))

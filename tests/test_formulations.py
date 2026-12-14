@@ -77,6 +77,14 @@ def test_energy_equals_cost():
         assert sg.energy(bits) == pytest.approx(diff ** 2)
 
 
+def test_rebuild_does_not_keep_stale_state():
+    sg = SpinGlass()
+    sg.fromGraph(nx.complete_graph(3), 'clique')
+    with pytest.raises(InvalidProblemError):
+        sg.fromGraph(nx.complete_graph(3), 'nope')
+    assert sg.hamiltonian is None and sg.num_qubits is None
+
+
 # ------------------------------------------------------------- set problems
 
 def test_number_partition():
@@ -164,6 +172,21 @@ def test_sat_counts_violated_clauses_when_unsatisfiable():
 
 def tri_tail():
     return nx.Graph([(0, 1), (1, 2), (0, 2), (2, 3), (3, 4)])
+
+
+@pytest.mark.parametrize('G', [nx.petersen_graph(), tri_tail(), nx.complete_graph(4)])
+def test_clique(G):
+    nodes = list(G.nodes())
+    sg = SpinGlass()
+    sg.fromGraph(G, 'clique')
+
+    def cost(b):
+        chosen = [v for v, x in zip(nodes, b) if x]
+        if any(not G.has_edge(u, v) for u, v in combinations(chosen, 2)):
+            return None
+        return -len(chosen)
+
+    assert_matches(sg, len(nodes), cost)
 
 
 @pytest.mark.parametrize('G', [nx.house_graph(), nx.star_graph(4), nx.petersen_graph()])
