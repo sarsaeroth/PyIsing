@@ -564,3 +564,47 @@ def test_power_domination(G, steps, expected):
 
     assert_matches(sg, len(nodes), cost)
     assert ground(sg)[0] == pytest.approx(expected)
+
+
+# ------------------------------------------------------------------ job shop
+
+def job_shop_cost(jobs, T):
+    ops = [(j, k, m, d) for j, job in enumerate(jobs) for k, (m, d) in enumerate(job)]
+
+    def cost(b):
+        start = one_hot_rows(b, len(ops), T)
+        if start is None:
+            return None
+        for o, (_, _, _, d) in enumerate(ops):
+            if start[o] + d > T:
+                return None
+        for a, c in combinations(range(len(ops)), 2):
+            ja, ka, ma, da = ops[a]
+            jc, kc, mc, dc = ops[c]
+            if ja == jc and kc == ka + 1 and start[c] < start[a] + da:
+                return None
+            if ma == mc and start[a] < start[c] + dc and start[c] < start[a] + da:
+                return None
+        return 0
+    return cost, len(ops)
+
+
+@pytest.mark.parametrize('jobs,T,feasible', [
+    ([[(0, 1), (1, 1)], [(1, 1), (0, 1)]], 2, True),
+    ([[(0, 1), (1, 1)], [(0, 1), (1, 1)]], 2, False),
+    ([[(0, 1), (1, 1)], [(0, 1), (1, 1)]], 3, True),
+    ([[(0, 2), (1, 1)], [(1, 2)]], 3, True),
+    ([[(0, 2), (1, 1)], [(1, 3)]], 3, False),
+    ([[(0, 2), (1, 1)], [(1, 3)]], 4, True),
+])
+def test_job_shop(jobs, T, feasible):
+    sg = SpinGlass()
+    sg.fromJobShop(jobs, T)
+    cost, num_ops = job_shop_cost(jobs, T)
+    energy, found = ground(sg)
+    _, expected = brute(num_ops * T, cost)
+    assert (energy == pytest.approx(0)) == feasible == bool(expected)
+    if feasible:
+        assert found == expected
+        schedule = sg.solve()['solution']
+        assert set(schedule) == {(j, k) for j, job in enumerate(jobs) for k in range(len(job))}

@@ -71,7 +71,7 @@ No linter or CI is configured.
 
 ## Architecture Overview
 
-- `pyising/spinglass.py` - `SpinGlass` turns a problem instance into a diagonal Ising Hamiltonian (`qiskit.quantum_info.SparsePauliOp`). Public builders: `fromGraph`, `fromSet`, `fromBILP`, `fromSchedule`, `fromJobs`, `fromQAP`, `fromFactoring`, `fromIsing`, `fromSK` (camelCase is the original public API; keep it, snake_case aliases sit at the bottom of the class). Each problem is a `_graph_<name>` / `_set_<name>` method that writes its cost function into an `_IsingBuilder`.
+- `pyising/spinglass.py` - `SpinGlass` turns a problem instance into a diagonal Ising Hamiltonian (`qiskit.quantum_info.SparsePauliOp`). Public builders: `fromGraph`, `fromSet`, `fromBILP`, `fromSchedule`, `fromJobs`, `fromJobShop`, `fromQAP`, `fromFactoring`, `fromIsing`, `fromSK` (camelCase is the original public API; keep it, snake_case aliases sit at the bottom of the class). Each problem is a `_graph_<name>` / `_set_<name>` method that writes its cost function into an `_IsingBuilder`.
 - `_IsingBuilder` is the only place binary-variable algebra is converted to Z / ZZ terms (`add_x`, `add_xx`, `add_product`, `add_square`, `slack`, `one_hot`, `at_least_one`). Never hand-expand a penalty into Pauli coefficients; that was the source of nearly every historical bug here.
 - `pyising/simulation.py` - `Simulation` runs a Trotterised adiabatic sweep on a state vector and tracks the spectral gap. It relies on the problem Hamiltonian being diagonal (`SpinGlass.energies()`).
 - Each formulation returns `(num_variables, info)`; an optional `info['decode']` callable powers `SpinGlass.decode()` / `solve()`.

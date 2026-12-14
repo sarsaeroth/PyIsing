@@ -49,6 +49,7 @@ print(sg.decode(best), sg.energy(sg.bitstring(best)))
 | `fromBILP(c, A_eq, b_eq, A_ineq, b_ineq, maximize=False)` | binary integer linear programming |
 | `fromSchedule(jobs, deadlines, weights)` | single-machine weighted tardiness |
 | `fromJobs(lengths, num_machines)` | Lucas 6.3 job sequencing (minimise the longest machine) |
+| `fromJobShop(jobs, horizon)` | job-shop scheduling feasibility within a horizon (Venturelli et al.) |
 | `fromQAP(flow, distance)` | quadratic assignment |
 | `fromFactoring(N, p_bits, q_bits)` | integer factoring |
 | `fromIsing(h, J)`, `fromSK(n, seed)` | explicit Ising model; random Sherrington-Kirkpatrick instance |

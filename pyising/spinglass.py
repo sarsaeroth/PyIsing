@@ -1408,6 +1408,52 @@ class SpinGlass:
         self._finalize(b, 'job_sequencing', n * m, decode=_assign(range(n), list(range(m))),
                        penalty_A=penalty_A, num_machines=m)
 
+    def fromJobShop(self, jobs, horizon, penalty_A=1.0):
+        """Job-shop scheduling feasibility (Venturelli et al., arXiv:1506.08479).
+
+        ``jobs`` is a list of jobs, each a list of ``(machine, duration)``
+        operations that must run in order; a machine runs one operation at a
+        time. ``x[o, t]`` at qubit ``o * horizon + t`` means operation ``o``
+        (numbered job by job) starts at time ``t``. The ground energy is 0
+        exactly when everything can finish by ``horizon``; search over
+        ``horizon`` for the minimum makespan. ``decode`` returns
+        ``{(job, operation): start}``.
+        """
+        self._reset()
+        T = _positive_int('horizon', horizon)
+        _positive('penalty_A', penalty_A)
+        ops = []
+        for j, job in enumerate(jobs):
+            if not job:
+                raise InvalidParameterError("Every job needs at least one operation.")
+            for k, (machine, duration) in enumerate(job):
+                duration = _nonneg_ints('duration', [duration], InvalidParameterError)[0]
+                if duration == 0:
+                    raise InvalidParameterError("Operation durations must be positive.")
+                ops.append((j, k, machine, duration))
+        if not ops:
+            raise InvalidParameterError("jobs must be non-empty.")
+        b = _IsingBuilder()
+        b.new_vars(len(ops) * T)
+        starts = [range(max(T - d + 1, 0)) for _, _, _, d in ops]
+        for o, (_, _, _, d) in enumerate(ops):
+            b.one_hot([o * T + t for t in starts[o]], penalty_A)
+            for t in range(len(starts[o]), T):
+                b.add_x(o * T + t, penalty_A)
+        for o1, o2 in combinations(range(len(ops)), 2):
+            j1, k1, m1, d1 = ops[o1]
+            j2, k2, m2, d2 = ops[o2]
+            for t1 in starts[o1]:
+                for t2 in starts[o2]:
+                    # consecutive operations of one job must not start early
+                    out_of_order = j1 == j2 and k2 == k1 + 1 and t2 < t1 + d1
+                    overlap = m1 == m2 and t1 < t2 + d2 and t2 < t1 + d1
+                    if out_of_order or overlap:
+                        b.add_xx(o1 * T + t1, o2 * T + t2, penalty_A)
+        labels = [(j, k) for j, k, _, _ in ops]
+        self._finalize(b, 'job_shop', len(ops) * T, decode=_assign(labels, list(range(T))),
+                       penalty_A=penalty_A, horizon=T)
+
     def fromQAP(self, flow, distance, penalty_A=None):
         """Quadratic assignment: place facility ``i`` at location ``p``
         (``x[i, p]`` at qubit ``i * n + p``) minimising
@@ -1519,6 +1565,7 @@ class SpinGlass:
     from_bilp = fromBILP
     from_schedule = fromSchedule
     from_jobs = fromJobs
+    from_job_shop = fromJobShop
     from_qap = fromQAP
     from_factoring = fromFactoring
     from_ising = fromIsing
