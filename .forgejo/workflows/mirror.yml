@@ -1,0 +1,47 @@
+# Mirror every pushed branch and tag from this Forgejo instance to GitHub.
+#
+# One-time setup on the Forgejo repository (Settings -> Actions -> Secrets):
+#   MIRROR_GITHUB_TOKEN  a GitHub token with "Contents: read and write" on sarsaeroth/PyIsing
+# (Forgejo rejects secret names that start with GITHUB_, hence the name.)
+#
+# The push is never forced: if GitHub has commits this instance lacks, the job
+# fails instead of overwriting them.
+name: mirror
+
+on:
+  push:
+    branches: ["**"]
+    tags: ["**"]
+
+concurrency:
+  group: mirror-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  MIRROR_URL: https://github.com/sarsaeroth/PyIsing.git
+
+jobs:
+  github:
+    # Change this to a label your runner registers if it is not "docker".
+    runs-on: docker
+    timeout-minutes: 10
+    steps:
+      # The instance's address as the runner gives it, never a hard-coded host.
+      - uses: actions/checkout@v4
+        with:
+          github-server-url: ${{ github.server_url }}
+          token: ${{ github.token }}
+          fetch-depth: 0
+
+      - name: Push to GitHub
+        env:
+          MIRROR_GITHUB_TOKEN: ${{ secrets.MIRROR_GITHUB_TOKEN }}
+        run: |
+          if [ -z "$MIRROR_GITHUB_TOKEN" ]; then
+            echo "MIRROR_GITHUB_TOKEN is not set on this repository; nothing mirrored." >&2
+            exit 1
+          fi
+          # Header instead of a URL credential so the token cannot appear in git's error output.
+          auth=$(printf 'x-access-token:%s' "$MIRROR_GITHUB_TOKEN" | base64 | tr -d '\n')
+          git -c "http.https://github.com/.extraheader=Authorization: Basic $auth" \
+            push "$MIRROR_URL" "HEAD:${GITHUB_REF}"
