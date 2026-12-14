@@ -187,6 +187,42 @@ def _nonneg_ints(name, values, exc):
     return out
 
 
+def _pick(items):
+    return lambda bits: [item for item, bit in zip(items, bits) if bit]
+
+
+def _assign(rows, columns):
+    """Rows of a one-hot matrix -> {row: column}; None where a row is not one-hot."""
+    k = len(columns)
+
+    def decode(bits):
+        out = {}
+        for r, row in enumerate(rows):
+            ones = [columns[c] for c in range(k) if bits[r * k + c]]
+            out[row] = ones[0] if len(ones) == 1 else None
+        return out
+    return decode
+
+
+def _order(nodes):
+    """x[v, p] at v * n + p -> list of nodes by position (None for an empty slot)."""
+    n = len(nodes)
+
+    def decode(bits):
+        tour = [None] * n
+        for v in range(n):
+            for p in range(n):
+                if bits[v * n + p]:
+                    tour[p] = nodes[v]
+        return tour
+    return decode
+
+
+def _two_sides(items):
+    return lambda bits: ([it for it, bit in zip(items, bits) if not bit],
+                         [it for it, bit in zip(items, bits) if bit])
+
+
 class SpinGlass:
     """Ising Hamiltonian for one problem instance.
 
@@ -211,8 +247,9 @@ class SpinGlass:
         self._offset = 0.0
         self._h = {}
         self._J = {}
+        self._decode = None
 
-    def _finalize(self, b, problem, num_variables, **info):
+    def _finalize(self, b, problem, num_variables, decode=None, **info):
         if b.num_vars == 0:
             raise InvalidProblemError(f"Problem '{problem}' instance has no variables.")
         self.num_qubits = b.num_vars
@@ -223,6 +260,7 @@ class SpinGlass:
         terms += [("Z", [i], c) for i, c in sorted(self._h.items())]
         terms += [("ZZ", [i, j], c) for (i, j), c in sorted(self._J.items())]
         self.hamiltonian = SparsePauliOp.from_sparse_list(terms, num_qubits=self.num_qubits)
+        self._decode = decode
         self.problem_info = {
             'problem': problem,
             'num_variables': num_variables,
@@ -272,6 +310,37 @@ class SpinGlass:
         total += sum(c * z[i] * z[j] for (i, j), c in self._J.items())
         return total
 
+    def decode(self, bits):
+        """Translate an assignment into the problem's own terms.
+
+        ``bits`` is a bitstring / sequence in variable order, or a basis-state
+        index. The result depends on the problem: chosen vertices, edges or
+        subset indices; a ``{vertex: colour}`` or ``{job: start}`` mapping; a
+        tour as a list of vertices; ``(p, q)`` for factoring; and so on. The
+        assignment is decoded as given - check ``energy(bits)`` (or compare
+        with ``ground_states()``) to know whether it is feasible.
+        """
+        self._require_hamiltonian()
+        if isinstance(bits, (Integral, np.integer)):
+            bits = self.bitstring(bits)
+        bits = [int(x) for x in bits]
+        if len(bits) != self.num_qubits:
+            raise InvalidParameterError(f"Expected {self.num_qubits} bits, got {len(bits)}.")
+        if self._decode is None:
+            return bits
+        return self._decode(bits)
+
+    def solve(self):
+        """Exact solution by enumeration (small instances only).
+
+        Returns a dict with the ground ``energy``, one optimal ``bitstring``,
+        its decoded ``solution`` and ``num_optimal`` (count of ground states,
+        slack/ancilla configurations included).
+        """
+        energy, states = self.ground_states()
+        return {'energy': energy, 'bitstring': states[0],
+                'solution': self.decode(states[0]), 'num_optimal': len(states)}
+
     def ground_states(self, tol=1e-9):
         """Return ``(ground_energy, [bitstrings])`` by exhaustive enumeration."""
         energies = self.energies()
@@ -314,10 +383,11 @@ class SpinGlass:
 
         b = _IsingBuilder()
         num_variables, info = getattr(self, f'_graph_{problem}')(b, G, kwargs)
+        decode = info.pop('decode', None)
         if kwargs:
             raise InvalidParameterError(
                 f"Unexpected parameter(s) for '{problem}': {sorted(kwargs)}.")
-        self._finalize(b, problem, num_variables, **info)
+        self._finalize(b, problem, num_variables, decode=decode, **info)
 
     @staticmethod
     def _weight(data):
@@ -334,7 +404,7 @@ class SpinGlass:
         for i, j in combinations(range(len(nodes)), 2):
             if not G.has_edge(nodes[i], nodes[j]):
                 b.add_xx(i, j, A)
-        return len(nodes), {'penalty_A': A}
+        return len(nodes), {'penalty_A': A, 'decode': _pick(nodes)}
 
     def _graph_coloring(self, b, G, kw):
         k = _positive_int('k', kw.pop('k', 3))
@@ -348,7 +418,7 @@ class SpinGlass:
         for u, v in G.edges():
             for c in range(k):
                 b.add_xx(idx[u] * k + c, idx[v] * k + c, A)
-        return n * k, {'penalty_A': A, 'k': k}
+        return n * k, {'penalty_A': A, 'k': k, 'decode': _assign(nodes, list(range(k)))}
 
     def _graph_covering(self, b, G, kw):
         # Minimum vertex cover: B sum x_v + A sum_{uv} (1 - x_u)(1 - x_v), A > B.
@@ -361,7 +431,7 @@ class SpinGlass:
             b.add_x(i, B)
         for u, v in G.edges():
             b.add_product((1.0, {idx[u]: -1.0}), (1.0, {idx[v]: -1.0}), A)
-        return len(nodes), {'penalty_A': A}
+        return len(nodes), {'penalty_A': A, 'decode': _pick(nodes)}
 
     def _graph_partition(self, b, G, kw):
         # Lucas 2.2: A (sum s_v)^2 + B sum_{uv} (1 - s_u s_v) / 2.
@@ -378,7 +448,7 @@ class SpinGlass:
         for u, v in G.edges():
             b.add_constant(B / 2)
             b.add_zz(idx[u], idx[v], -B / 2)
-        return n, {'penalty_A': A}
+        return n, {'penalty_A': A, 'decode': _two_sides(nodes)}
 
     def _tour_constraints(self, b, G, A, cyclic=True):
         nodes = list(G.nodes())
@@ -400,13 +470,13 @@ class SpinGlass:
         # As the cycle, without the edge from the last position back to the first.
         A = _positive('penalty_A', kw.pop('penalty_A', 1.0))
         nodes, n = self._tour_constraints(b, G, A, cyclic=False)
-        return n * n, {'penalty_A': A}
+        return n * n, {'penalty_A': A, 'decode': _order(nodes)}
 
     def _graph_hamiltonian(self, b, G, kw):
         # x[v, p] at qubit v * n + p: vertex v is visited at position p.
         A = _positive('penalty_A', kw.pop('penalty_A', 1.0))
         nodes, n = self._tour_constraints(b, G, A)
-        return n * n, {'penalty_A': A}
+        return n * n, {'penalty_A': A, 'decode': _order(nodes)}
 
     def _graph_tsp(self, b, G, kw):
         weights = [self._weight(d) for _, _, d in G.edges(data=True)]
@@ -424,7 +494,7 @@ class SpinGlass:
                 b.add_xx(idx[u] * n + p, idx[v] * n + p_next, w)
                 if not G.is_directed() and n > 2:
                     b.add_xx(idx[v] * n + p, idx[u] * n + p_next, w)
-        return n * n, {'penalty_A': A}
+        return n * n, {'penalty_A': A, 'decode': _order(nodes)}
 
     def _graph_clique_cover(self, b, G, kw):
         k = _positive_int('k', kw.pop('k', 2))
@@ -438,7 +508,7 @@ class SpinGlass:
             if not G.has_edge(nodes[i], nodes[j]):
                 for c in range(k):
                     b.add_xx(i * k + c, j * k + c, A)
-        return n * k, {'penalty_A': A, 'k': k}
+        return n * k, {'penalty_A': A, 'k': k, 'decode': _assign(nodes, list(range(k)))}
 
     def _graph_minimal_maximal_matching(self, b, G, kw):
         # Lucas 4.5: A (two chosen edges share a vertex)
@@ -464,7 +534,7 @@ class SpinGlass:
         for u, v in edges:
             b.add_product((1.0, {e: -1.0 for e in incident[u]}),
                           (1.0, {e: -1.0 for e in incident[v]}), B)
-        return len(edges), {'penalty_A': A, 'penalty_B': B}
+        return len(edges), {'penalty_A': A, 'penalty_B': B, 'decode': _pick(edges)}
 
     @staticmethod
     def _edge_index(G):
@@ -506,7 +576,7 @@ class SpinGlass:
         ]
         for cycle in _minimal_sets(cycle_sets):
             b.at_least_one(sorted(cycle), A)
-        return len(edges), {'penalty_A': A}
+        return len(edges), {'penalty_A': A, 'decode': _pick([(u, v) for u, v, _ in edges])}
 
     def _feedback_vertex_set(self, b, G, kw):
         A = _positive('penalty_A', kw.pop('penalty_A', 2.0))
@@ -520,7 +590,7 @@ class SpinGlass:
         cycle_sets = [frozenset(idx[v] for v in c) for c in self._cycles(G, limit)]
         for cycle in _minimal_sets(cycle_sets):
             b.at_least_one(sorted(cycle), A)
-        return len(nodes), {'penalty_A': A}
+        return len(nodes), {'penalty_A': A, 'decode': _pick(nodes)}
 
     @staticmethod
     def _encoding(kw):
@@ -550,7 +620,7 @@ class SpinGlass:
             for i in range(levels):
                 for j in range(i + 1):
                     b.add_xx(height[idx[u]][i], height[idx[v]][j], A)
-        return n, {'penalty_A': A, 'encoding': 'polynomial'}
+        return n, {'penalty_A': A, 'encoding': 'polynomial', 'decode': _pick(nodes)}
 
     def _fes_heights(self, b, G, kw):
         # Directed feedback edge set in polynomial size (after Lucas 8.5):
@@ -584,7 +654,7 @@ class SpinGlass:
                 b.add_product((0.0, {z[i]: 1.0}), (1.0, {height[idx[u]][i]: -1.0}), A)
                 for j in range(i + 1):
                     b.add_xx(z[i], height[idx[v]][j], A)
-        return len(edges), {'penalty_A': A, 'encoding': 'polynomial'}
+        return len(edges), {'penalty_A': A, 'encoding': 'polynomial', 'decode': _pick(edges)}
 
     def _depth_structure(self, b, G, A, levels, required, single_root):
         """Rooted forest via depths. x[v][d] = v is in the forest at depth d;
@@ -647,7 +717,7 @@ class SpinGlass:
                     terms[s] = float(coeff)
                 b.add_square((-float(max_degree), terms), A)
         return num_variables, {'penalty_A': A, 'encoding': 'polynomial',
-                               'edge_qubits': dict(edge_qubits), **problem_info}
+                               'edge_qubits': dict(edge_qubits), **problem_info, 'decode': lambda bits: [edges[e][:2] for e in sorted(edge_qubits) if any(bits[q] for q in edge_qubits[e])]}
 
     def _graph_ufvs(self, b, G, kw):
         if self._encoding(kw) == 'enumerate':
@@ -673,7 +743,7 @@ class SpinGlass:
         for var in z.values():
             b.add_x(var, -C)
         return b.num_vars, {'penalty_A': C, 'encoding': 'polynomial',
-                            'vertex_qubits': {i: list(x[v]) for i, v in enumerate(nodes)}}
+                            'vertex_qubits': {i: list(x[v]) for i, v in enumerate(nodes)}, 'decode': lambda bits: [v for v in nodes if not any(bits[q] for q in x[v])]}
 
     def _graph_mst(self, b, G, kw):
         # B sum w_e x_e + A (sum x_e - (n - 1))^2
@@ -710,7 +780,7 @@ class SpinGlass:
                 for s, coeff in b.slack(max_degree).items():
                     terms[s] = float(coeff)
                 b.add_square((-float(max_degree), terms), A)
-        return len(edges), {'penalty_A': A}
+        return len(edges), {'penalty_A': A, 'decode': _pick([(u, v) for u, v, _ in edges])}
 
     def _graph_steiner_tree(self, b, G, kw):
         # B sum w_e x_e + A sum_cuts (sum_{e in cut} x_e - 1 - slack)^2 over every
@@ -759,7 +829,7 @@ class SpinGlass:
                             "use a smaller instance or raise max_constraints.")
         for cut in sorted(cuts, key=sorted):
             b.at_least_one(sorted(cut), A)
-        return len(edges), {'penalty_A': A, 'terminals': terminals}
+        return len(edges), {'penalty_A': A, 'terminals': terminals, 'decode': _pick([(u, v) for u, v, _ in edges])}
 
     def _graph_isomorphism(self, b, G, kw):
         # x[u, v] at qubit u * n + v: vertex u of G1 maps to vertex v of G2.
@@ -781,7 +851,7 @@ class SpinGlass:
                 for v2 in range(n):
                     if v1 != v2 and edge1 != G2.has_edge(nodes2[v1], nodes2[v2]):
                         b.add_xx(u1 * n + v1, u2 * n + v2, A)
-        return n * n, {'penalty_A': A}
+        return n * n, {'penalty_A': A, 'decode': _assign(nodes1, nodes2)}
 
 
     # -- additional graph problems ------------------------------------------
@@ -797,7 +867,7 @@ class SpinGlass:
             b.add_x(i, -B)
         for u, v in G.edges():
             b.add_xx(idx[u], idx[v], A)
-        return len(nodes), {'penalty_A': A}
+        return len(nodes), {'penalty_A': A, 'decode': _pick(nodes)}
 
     def _graph_chromatic_number(self, b, G, kw):
         # x[v, c] at v * K + c, then u_c = "colour c is used".
@@ -821,7 +891,7 @@ class SpinGlass:
                 b.add_xx(idx[u] * K + c, idx[v] * K + c, A)
         for c in range(K):
             b.add_x(used[c], B)
-        return n * K + K, {'penalty_A': A, 'max_colors': K}
+        return n * K + K, {'penalty_A': A, 'max_colors': K, 'decode': _assign(nodes, list(range(K)))}
 
     def _graph_max_cut(self, b, G, kw):
         # Energy = -(weight of cut edges); no constraints.
@@ -832,7 +902,7 @@ class SpinGlass:
             w = self._weight(data)
             b.add_constant(-w / 2)
             b.add_zz(idx[u], idx[v], w / 2)
-        return len(nodes), {}
+        return len(nodes), {'decode': _two_sides(nodes)}
 
     def _graph_max_k_cut(self, b, G, kw):
         # x[v, c] at v * k + c. Energy = -(weight of edges between different parts).
@@ -852,7 +922,7 @@ class SpinGlass:
             b.add_constant(-w)
             for c in range(k):
                 b.add_xx(idx[u] * k + c, idx[v] * k + c, w)
-        return n * k, {'penalty_A': A, 'k': k}
+        return n * k, {'penalty_A': A, 'k': k, 'decode': _assign(nodes, list(range(k)))}
 
     def _graph_dominating_set(self, b, G, kw):
         # B sum x_v + A sum_v (sum_{u in N[v]} x_u - 1 - slack)^2, A > B.
@@ -866,7 +936,7 @@ class SpinGlass:
         closed = [frozenset([idx[v], *(idx[u] for u in G.neighbors(v))]) for v in nodes]
         for group in _minimal_sets(closed):
             b.at_least_one(sorted(group), A)
-        return len(nodes), {'penalty_A': A}
+        return len(nodes), {'penalty_A': A, 'decode': _pick(nodes)}
 
     def _graph_linear_arrangement(self, b, G, kw):
         # Minimum linear arrangement: x[v, p] at v * n + p, a permutation matrix;
@@ -886,7 +956,7 @@ class SpinGlass:
                 for q in range(n):
                     if p != q:
                         b.add_xx(idx[u] * n + p, idx[v] * n + q, abs(p - q))
-        return n * n, {'penalty_A': A}
+        return n * n, {'penalty_A': A, 'decode': _assign(nodes, list(range(n)))}
 
     def _graph_burning(self, b, G, kw):
         # Can the graph be burned in k rounds? x[v, i] at v * k + i: the fire
@@ -905,7 +975,7 @@ class SpinGlass:
             reach = [idx[u] * k + i for i in range(k) for u in nodes
                      if dist[u].get(v, n) <= k - 1 - i]
             b.at_least_one(reach, A, max_total=k)
-        return n * k, {'penalty_A': A, 'k': k}
+        return n * k, {'penalty_A': A, 'k': k, 'decode': lambda bits: [[v for i_v, v in enumerate(nodes) if bits[i_v * k + i]] for i in range(k)]}
 
     def _graph_metric_dimension(self, b, G, kw):
         # Smallest resolving set: for every pair u != v some chosen s has
@@ -923,7 +993,7 @@ class SpinGlass:
                   for u, v in combinations(nodes, 2)]
         for group in _minimal_sets(groups):
             b.at_least_one(sorted(group), A)
-        return len(nodes), {'penalty_A': A}
+        return len(nodes), {'penalty_A': A, 'decode': _pick(nodes)}
 
     def _forcing_layers(self, b, G, A, initial, steps):
         """Colour-change (zero forcing) rule over ``steps`` synchronous rounds.
@@ -962,7 +1032,7 @@ class SpinGlass:
         for q in start:
             b.add_x(q, B)
         self._forcing_layers(b, G, A, dict(zip(nodes, start)), steps)
-        return len(nodes), {'penalty_A': A, 'steps': steps}
+        return len(nodes), {'penalty_A': A, 'steps': steps, 'decode': _pick(nodes)}
 
     def _graph_power_domination(self, b, G, kw):
         # Minimum power dominating set (PMU placement): chosen vertices observe
@@ -988,7 +1058,7 @@ class SpinGlass:
                 terms[s] = -float(coeff)
             b.add_square((0.0, terms), A)
         self._forcing_layers(b, G, A, observed, int(steps))
-        return len(nodes), {'penalty_A': A, 'steps': int(steps)}
+        return len(nodes), {'penalty_A': A, 'steps': int(steps), 'decode': _pick(nodes)}
 
     # ------------------------------------------------------------------
     # Set / number problems
@@ -1009,10 +1079,11 @@ class SpinGlass:
             raise InvalidProblemError(f"Problem '{problem}' not supported.")
         b = _IsingBuilder()
         num_variables, info = getattr(self, f'_set_{problem}')(b, S, kwargs)
+        decode = info.pop('decode', None)
         if kwargs:
             raise InvalidParameterError(
                 f"Unexpected parameter(s) for '{problem}': {sorted(kwargs)}.")
-        self._finalize(b, problem, num_variables, **info)
+        self._finalize(b, problem, num_variables, decode=decode, **info)
 
     def _set_partition(self, b, S, kw):
         # (sum_i n_i s_i)^2: energy is the squared difference of the two sums.
@@ -1030,7 +1101,7 @@ class SpinGlass:
         for i in range(n):
             for j in range(n):
                 b.add_zz(i, j, values[i] * values[j])
-        return n, {}
+        return n, {'decode': _two_sides(values)}
 
     @staticmethod
     def _subset_instance(S, name):
@@ -1048,7 +1119,7 @@ class SpinGlass:
         b.new_vars(len(subsets))
         for alpha in universe:
             b.one_hot([i for i, s in enumerate(subsets) if alpha in s], A)
-        return len(subsets), {'penalty_A': A}
+        return len(subsets), {'penalty_A': A, 'decode': _pick(range(len(subsets)))}
 
     def _set_set_packing(self, b, S, kw):
         # Maximum set packing: -B sum x_i + A sum_{overlapping pairs} x_i x_j, A > B.
@@ -1061,7 +1132,7 @@ class SpinGlass:
         for i, j in combinations(range(len(subsets)), 2):
             if subsets[i] & subsets[j]:
                 b.add_xx(i, j, A)
-        return len(subsets), {'penalty_A': A}
+        return len(subsets), {'penalty_A': A, 'decode': _pick(range(len(subsets)))}
 
     def _set_set_cover(self, b, S, kw):
         # Minimum set cover: B sum x_i + A sum_alpha (sum_{i ni alpha} x_i - 1 - slack)^2.
@@ -1079,7 +1150,7 @@ class SpinGlass:
             groups.append(containing)
         for group in _minimal_sets(groups):
             b.at_least_one(sorted(group), A)
-        return len(subsets), {'penalty_A': A}
+        return len(subsets), {'penalty_A': A, 'decode': _pick(range(len(subsets)))}
 
     def _set_sat(self, b, S, kw):
         # Weighted MAX-SAT: A * weight per violated clause ('weights' is optional,
@@ -1117,7 +1188,7 @@ class SpinGlass:
                 b.add_product(false[0], w, -2 * P)
                 b.add_product(false[1], w, -2 * P)
                 b.add_product(w, (1.0, {}), 3 * P)
-        return n, {'penalty_A': A0}
+        return n, {'penalty_A': A0, 'decode': lambda bits: [bool(x) for x in bits[:n]]}
 
     def _set_knapsack(self, b, S, kw):
         # -B sum v_i x_i + A (sum w_i x_i + slack - capacity)^2, A > B max(v).
@@ -1140,7 +1211,7 @@ class SpinGlass:
         for s, coeff in b.slack(capacity).items():
             terms[s] = float(coeff)
         b.add_square((-float(capacity), terms), A)
-        return n, {'penalty_A': A}
+        return n, {'penalty_A': A, 'decode': _pick(range(n))}
 
 
     def _set_subset_sum(self, b, S, kw):
@@ -1152,7 +1223,7 @@ class SpinGlass:
             raise InvalidSetError("Subset sum requires at least one value.")
         b.new_vars(len(values))
         b.add_square((-float(S['target']), {i: float(v) for i, v in enumerate(values)}))
-        return len(values), {}
+        return len(values), {'decode': _pick(range(len(values)))}
 
     def _set_multiway_partition(self, b, S, kw):
         # x[i, c] at i * k + c.  A (one part per item) + sum_c (load_c - total / k)^2.
@@ -1170,7 +1241,7 @@ class SpinGlass:
             b.one_hot([i * k + c for c in range(k)], A)
         for c in range(k):
             b.add_square((-total / k, {i * k + c: float(values[i]) for i in range(n)}))
-        return n * k, {'penalty_A': A, 'k': k}
+        return n * k, {'penalty_A': A, 'k': k, 'decode': _assign(range(n), list(range(k)))}
 
     def _set_bin_packing(self, b, S, kw):
         # x[i, j] at i * m + j (item i in bin j), then y_j = "bin j is used".
@@ -1197,7 +1268,7 @@ class SpinGlass:
             for s, coeff in b.slack(capacity).items():
                 terms[s] = float(coeff)
             b.add_square((0.0, terms), A)
-        return n * m + m, {'penalty_A': A, 'num_bins': m}
+        return n * m + m, {'penalty_A': A, 'num_bins': m, 'decode': _assign(range(n), list(range(m)))}
 
     # ------------------------------------------------------------------
     # Binary integer linear programming
@@ -1253,7 +1324,8 @@ class SpinGlass:
             for s, coeff in b.slack(rhs - lowest).items():
                 terms[s] = float(coeff)
             b.add_square((-float(rhs), terms), penalty_A)
-        self._finalize(b, 'bilp', n, penalty_A=penalty_A, maximize=bool(maximize))
+        self._finalize(b, 'bilp', n, decode=lambda bits: bits[:n],
+                       penalty_A=penalty_A, maximize=bool(maximize))
 
     # ------------------------------------------------------------------
     # Job sequencing
@@ -1299,7 +1371,8 @@ class SpinGlass:
                 for t2 in starts[k]:
                     if t1 < t2 + jobs[k] and t2 < t1 + jobs[j]:
                         b.add_xx(j * T + t1, k * T + t2, penalty_A)
-        self._finalize(b, 'schedule', n * T, penalty_A=penalty_A, horizon=T)
+        self._finalize(b, 'schedule', n * T, decode=_assign(range(n), list(range(T))),
+                       penalty_A=penalty_A, horizon=T)
 
     def fromJobs(self, lengths, num_machines, penalty_A=None):
         """Lucas 6.3: assign jobs to machines minimising the longest machine.
@@ -1332,7 +1405,8 @@ class SpinGlass:
             for s, coeff in b.slack(total).items():
                 terms[s] = -float(coeff)
             b.add_square((0.0, dict(terms)), penalty_A)
-        self._finalize(b, 'job_sequencing', n * m, penalty_A=penalty_A, num_machines=m)
+        self._finalize(b, 'job_sequencing', n * m, decode=_assign(range(n), list(range(m))),
+                       penalty_A=penalty_A, num_machines=m)
 
     def fromQAP(self, flow, distance, penalty_A=None):
         """Quadratic assignment: place facility ``i`` at location ``p``
@@ -1363,7 +1437,8 @@ class SpinGlass:
                     for q in range(n):
                         if p != q and distance[p, q]:
                             b.add_xx(i * n + p, j * n + q, flow[i, j] * distance[p, q])
-        self._finalize(b, 'qap', n * n, penalty_A=penalty_A)
+        self._finalize(b, 'qap', n * n, decode=_assign(range(n), list(range(n))),
+                       penalty_A=penalty_A)
 
     def fromFactoring(self, N, p_bits, q_bits, penalty_A=None):
         """Find ``p * q = N`` with ``p < 2**p_bits`` and ``q < 2**q_bits``.
@@ -1395,7 +1470,11 @@ class SpinGlass:
                 b.add_product(qj, wv, -2 * penalty_A)
                 b.add_x(w, 3 * penalty_A)
         b.add_square((-float(N), terms))
-        self._finalize(b, 'factoring', p_bits + q_bits, penalty_A=penalty_A,
+        def decode(bits):
+            return (sum(x << i for i, x in enumerate(bits[:p_bits])),
+                    sum(x << i for i, x in enumerate(bits[p_bits:p_bits + q_bits])))
+
+        self._finalize(b, 'factoring', p_bits + q_bits, decode=decode, penalty_A=penalty_A,
                        p_bits=p_bits, q_bits=q_bits)
 
     def fromIsing(self, h, J, offset=0.0):
@@ -1424,7 +1503,7 @@ class SpinGlass:
             if not (0 <= i < n and 0 <= j < n):
                 raise InvalidParameterError(f"J index {(i, j)} out of range.")
             b.add_zz(i, j, float(value))
-        self._finalize(b, 'ising', n)
+        self._finalize(b, 'ising', n, decode=lambda bits: [1 - 2 * x for x in bits])
 
     def fromSK(self, n, seed=None):
         """Random Sherrington-Kirkpatrick instance: J_ij ~ N(0, 1/n), no field."""
@@ -1433,3 +1512,14 @@ class SpinGlass:
         J = {(i, j): rng.normal(scale=1 / np.sqrt(n)) for i, j in combinations(range(n), 2)}
         self.fromIsing([0.0] * n, J)
         self.problem_info['problem'] = 'sk'
+
+    # snake_case aliases
+    from_graph = fromGraph
+    from_set = fromSet
+    from_bilp = fromBILP
+    from_schedule = fromSchedule
+    from_jobs = fromJobs
+    from_qap = fromQAP
+    from_factoring = fromFactoring
+    from_ising = fromIsing
+    from_sk = fromSK
