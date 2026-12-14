@@ -43,7 +43,7 @@ class InvalidParameterError(Exception):
 
 
 GRAPH_PROBLEMS = (
-    'clique', 'coloring', 'covering', 'hamiltonian', 'tsp', 'clique_cover',
+    'clique', 'coloring', 'covering', 'hamiltonian', 'partition', 'tsp', 'clique_cover',
     'isomorphism',
 )
 SET_PROBLEMS = (
@@ -358,6 +358,23 @@ class SpinGlass:
         for u, v in G.edges():
             b.add_product((1.0, {idx[u]: -1.0}), (1.0, {idx[v]: -1.0}), A)
         return len(nodes), {'penalty_A': A}
+
+    def _graph_partition(self, b, G, kw):
+        # Lucas 2.2: A (sum s_v)^2 + B sum_{uv} (1 - s_u s_v) / 2.
+        nodes = list(G.nodes())
+        idx = {v: i for i, v in enumerate(nodes)}
+        n = len(nodes)
+        B = 1.0
+        max_degree = max((d for _, d in G.degree()), default=0)
+        A = _positive('penalty_A', kw.pop('penalty_A', B * min(2 * max_degree, n) / 8 + 1))
+        b.new_vars(n)
+        for i in range(n):
+            for j in range(n):
+                b.add_zz(i, j, A)
+        for u, v in G.edges():
+            b.add_constant(B / 2)
+            b.add_zz(idx[u], idx[v], -B / 2)
+        return n, {'penalty_A': A}
 
     def _tour_constraints(self, b, G, A, cyclic=True):
         nodes = list(G.nodes())

@@ -189,6 +189,22 @@ def test_clique(G):
     assert_matches(sg, len(nodes), cost)
 
 
+@pytest.mark.parametrize('G', [nx.petersen_graph(), nx.cycle_graph(6), tri_tail()])
+def test_graph_partition(G):
+    nodes = list(G.nodes())
+    n = len(nodes)
+    sg = SpinGlass()
+    sg.fromGraph(G, 'partition')
+
+    def cost(b):
+        side = dict(zip(nodes, b))
+        if abs(2 * sum(b) - n) > n % 2:
+            return None
+        return sum(1 for u, v in G.edges() if side[u] != side[v])
+
+    assert_matches(sg, n, cost)
+
+
 @pytest.mark.parametrize('G', [nx.house_graph(), nx.star_graph(4), nx.petersen_graph()])
 def test_vertex_cover(G):
     nodes = list(G.nodes())
