@@ -44,7 +44,7 @@ class InvalidParameterError(Exception):
 
 GRAPH_PROBLEMS = (
     'clique', 'coloring', 'covering', 'hamiltonian', 'partition', 'tsp', 'clique_cover',
-    'isomorphism',
+    'minimal_maximal_matching', 'isomorphism',
 )
 SET_PROBLEMS = (
     'partition', 'exact_cover', 'set_packing', 'sat',
@@ -429,6 +429,32 @@ class SpinGlass:
                 for c in range(k):
                     b.add_xx(i * k + c, j * k + c, A)
         return n * k, {'penalty_A': A, 'k': k}
+
+    def _graph_minimal_maximal_matching(self, b, G, kw):
+        # Lucas 4.5: A (two chosen edges share a vertex)
+        #          + B sum_{uv} (1 - y_u)(1 - y_v), y_v = number of chosen edges at v
+        #          + C sum x_e,  with A > (max_degree - 2) B and B > C.
+        edges = list(G.edges())
+        if not edges:
+            raise InvalidGraphError("Graph has no edges.")
+        incident = defaultdict(list)
+        for e, (u, v) in enumerate(edges):
+            incident[u].append(e)
+            incident[v].append(e)
+        max_degree = max(len(es) for es in incident.values())
+        C = 1.0
+        B = 2.0
+        A = _positive('penalty_A', kw.pop('penalty_A', B * max_degree + 1))
+        b.new_vars(len(edges))
+        for e in range(len(edges)):
+            b.add_x(e, C)
+        for es in incident.values():
+            for e1, e2 in combinations(es, 2):
+                b.add_xx(e1, e2, A)
+        for u, v in edges:
+            b.add_product((1.0, {e: -1.0 for e in incident[u]}),
+                          (1.0, {e: -1.0 for e in incident[v]}), B)
+        return len(edges), {'penalty_A': A, 'penalty_B': B}
 
     @staticmethod
     def _edge_index(G):

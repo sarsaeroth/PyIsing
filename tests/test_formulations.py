@@ -322,6 +322,25 @@ def test_tsp_directed():
     assert ground(sg)[0] == pytest.approx(3)
 
 
+@pytest.mark.parametrize('G', [nx.cycle_graph(6), nx.path_graph(5), nx.star_graph(3),
+                               tri_tail(), nx.complete_graph(4)])
+def test_minimal_maximal_matching(G):
+    edges = list(G.edges())
+    sg = SpinGlass()
+    sg.fromGraph(G, 'minimal_maximal_matching')
+
+    def cost(b):
+        chosen = [e for e, x in zip(edges, b) if x]
+        used = [v for e in chosen for v in e]
+        if len(used) != len(set(used)):
+            return None
+        if any(u not in used and v not in used for u, v in edges):
+            return None
+        return len(chosen)
+
+    assert_matches(sg, len(edges), cost)
+
+
 def theta_graph():
     # two triangles sharing an edge plus a pendant path: cycle basis is not enough here
     return nx.Graph([(0, 1), (1, 2), (2, 0), (1, 3), (3, 2), (3, 4)])
