@@ -9,6 +9,7 @@ exactly unitary and needs only O(2^n) memory.
 import numpy as np
 from scipy.sparse import csr_matrix, diags
 from scipy.sparse.linalg import ArpackError, eigsh
+from threadpoolctl import threadpool_limits
 
 
 class MissingHamiltonianError(Exception):
@@ -19,9 +20,13 @@ class NotExecutedError(Exception):
     pass
 
 
-# Below this size ARPACK has too little room; above it the sparse solver is far
-# faster than a dense eigendecomposition.
-_DENSE_GAP_QUBITS = 6
+# Dense eigendecomposition up to this size (robust to any degeneracy), sparse
+# Lanczos above it.
+_DENSE_GAP_QUBITS = 10
+# Eigensolves here are small. Left to use every core, BLAS threads spend their
+# time contending with each other (and with anything else on the machine):
+# measured 15-35 s per gap at 16 threads against 0.4-0.8 s at 4.
+_GAP_BLAS_THREADS = 4
 _MAX_GAP_LEVELS = 64
 _GAP_MAX_ITERATIONS = 2000
 
@@ -106,6 +111,10 @@ class Simulation:
             values = np.sort(np.partition(self._diagonal, level)[:level + 1])
             return float(values[level] - values[0])
         hamiltonian = (1 - s) * self.transverse_hamiltonian + s * diags(self._diagonal)
+        with threadpool_limits(limits=_GAP_BLAS_THREADS):
+            return self._gap_from(hamiltonian, level)
+
+    def _gap_from(self, hamiltonian, level):
         if self.num_qubits <= _DENSE_GAP_QUBITS:
             values = np.linalg.eigvalsh(hamiltonian.toarray())
         else:

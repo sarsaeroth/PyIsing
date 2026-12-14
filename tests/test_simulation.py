@@ -106,9 +106,9 @@ def test_sparse_gap_path_agrees_with_dense(monkeypatch):
     sg.fromGraph(nx.petersen_graph(), 'covering')
     sim = Simulation()
     sim.initialize(sg, num_steps=4)
-    sparse_gap = sim._gap(0.5)
-    monkeypatch.setattr(module, '_DENSE_GAP_QUBITS', 10)
-    assert sim._gap(0.5) == pytest.approx(sparse_gap, abs=1e-5)
+    dense_gap = sim._gap(0.5)
+    monkeypatch.setattr(module, '_DENSE_GAP_QUBITS', 0)
+    assert sim._gap(0.5) == pytest.approx(dense_gap, abs=1e-5)
 
 
 def test_gap_skips_levels_that_merge_into_the_ground_manifold():

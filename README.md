@@ -83,7 +83,7 @@ Graph burning already has published QUBOs ([arXiv:2511.18292](https://arxiv.org/
 ## Scaling caveats
 
 - `solve()`, `ground_states()` and `energies()` enumerate all 2^n states and refuse beyond 26 qubits.
-- `Simulation` is a state-vector simulator: memory is O(2^n). Spectral-gap tracking dominates the run time (seconds per sample at 16 qubits); use `execute(compute_gaps=False)` or `gap_every=k`.
+- `Simulation` is a state-vector simulator: memory is O(2^n). Spectral-gap tracking dominates the run time; use `execute(compute_gaps=False)` or `gap_every=k` to cut it. Gap eigensolves are capped at 4 BLAS threads, which is much faster than letting them oversubscribe a busy machine.
 - The reported gap is between the ground level and the first level that does not merge into the ground manifold at the end of the sweep, so degenerate optima do not show up as a zero gap. With more than 64 degenerate optima it is reported as `nan`.
 - The evolution is a second-order Trotter split. Keep `total_time / num_steps` small relative to the problem's energy scale (large penalties or edge weights hurt) if you need it to track continuous-time evolution closely.
 
