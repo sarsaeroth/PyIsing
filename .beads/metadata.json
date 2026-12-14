@@ -1,0 +1,7 @@
+{
+  "database": "dolt",
+  "backend": "dolt",
+  "dolt_mode": "embedded",
+  "dolt_database": "pyising",
+  "project_id": "2d57495a-b0a2-4427-9e47-32dbf9b21515"
+}
